@@ -1600,6 +1600,34 @@ class RenameMergeTests(unittest.TestCase):
             content = (f"line {i}\n" * 20).encode()
             self.assertEqual((content, 0o100644), merged[b"moved/x%05d" % i])
 
+    def test_renamed_submodule_keeps_its_mode(self):
+        """A moved gitlink follows the rename and stays a gitlink."""
+        from dulwich.merge import _build_tree as build_tree
+
+        gitlink = b"a" * 40
+        edited = Blob.from_string(FILE.replace(b"50\n", b"T\n"))
+        self.store.add_object(edited)
+        base_tree = build_tree(
+            self.store,
+            {b"sub": (0o160000, gitlink), b"a.txt": (0o100644, FILE_SHA)},
+        )
+        ours_tree = build_tree(
+            self.store,
+            {b"sub2": (0o160000, gitlink), b"a.txt": (0o100644, FILE_SHA)},
+        )
+        theirs_tree = build_tree(
+            self.store,
+            {b"sub": (0o160000, gitlink), b"a.txt": (0o100644, edited.id)},
+        )
+        tree, conflicts = Merger(self.store).merge_trees(
+            base_tree, ours_tree, theirs_tree
+        )
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {(b"a.txt", 0o100644), (b"sub2", 0o160000)},
+            {(entry.path, entry.mode) for entry in tree.items()},
+        )
+
     def test_recursive_merge_follows_renames(self):
         """recursive_merge follows renames too, with the same arguments."""
         base = make_commit(tree=_build_tree(self.store, {b"dir/f.txt": FILE}), parents=[])
