@@ -828,7 +828,13 @@ class Merger:
 
         Returns:
             tuple of (merged_tree, list_of_conflicted_paths)
+
+        After the call, ``conflict_info`` describes this merge alone; a merger
+        reused for another merge starts each one clean.
         """
+        # ``conflict_info`` describes this merge and no other, so a merger used
+        # for more than one starts each one clean.
+        self.conflict_info = {}
         if not self.renames.enabled or base_tree is None:
             return self._merge_trees(base_tree, ours_tree, theirs_tree, b"")
         plan = self._rename_plan(base_tree, ours_tree, theirs_tree)

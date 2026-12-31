@@ -1475,6 +1475,31 @@ class RenameMergeTests(unittest.TestCase):
         )
         self.assertEqual([b"dir/g.txt", b"dir/h.txt"], sorted(merger.conflict_info))
 
+    def test_conflict_info_describes_one_merge(self):
+        """A merger reused for a second merge does not keep the first's paths."""
+        merger = Merger(self.store)
+        # The first merge renames dir/f.txt to dir/g.txt against a deletion, so
+        # its conflict is at the new name.
+        ours = self.commit({b"dir/g.txt": FILE, b"dir/o.txt": OTHER})
+        theirs = self.commit({b"dir/o.txt": OTHER})
+        merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/g.txt"], list(merger.conflict_info))
+
+        # The second merge conflicts on a path of its own, with no renames.
+        ours = self.commit({b"dir/f.txt": FILE.replace(b"50\n", b"A\n")})
+        theirs = self.commit({b"dir/f.txt": FILE.replace(b"50\n", b"B\n")})
+        _tree_id, conflicts = merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/f.txt"], conflicts)
+        self.assertEqual([b"dir/f.txt"], list(merger.conflict_info))
+
     def test_two_files_renamed_to_one_name_conflicts(self):
         """Two files renamed onto one name is a conflict."""
         merger = Merger(self.store)
