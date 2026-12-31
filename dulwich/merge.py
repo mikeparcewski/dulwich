@@ -253,6 +253,23 @@ def rename_options(
     return overrides.apply(options)
 
 
+def _parse_similarity(text: str) -> int | None:
+    """Return the percentage ``text`` names, or None if it is not one.
+
+    A similarity is a whole number of percent between 1 and 100.  Git answers
+    a value outside that range inconsistently -- it takes ``0`` for the default
+    and follows every rename above 100 -- so this refuses them instead, and
+    says so.
+    """
+    try:
+        score = int(text)
+    except ValueError:
+        return None
+    if not 1 <= score <= 100:
+        return None
+    return score
+
+
 def parse_strategy_options(
     options: Sequence[bytes | str] | None,
 ) -> RenameOverrides | None:
@@ -287,8 +304,9 @@ def parse_strategy_options(
         elif name == "find-renames":
             enabled = True
             if sep:
-                score = int(value.rstrip("%").strip())
-                if not 1 <= score <= 100:
+                digits = value.rstrip("%").strip()
+                score = _parse_similarity(digits)
+                if score is None:
                     raise ValueError(f"invalid rename similarity: {option!r}")
                 threshold = score
     return RenameOverrides(enabled=enabled, threshold=threshold)

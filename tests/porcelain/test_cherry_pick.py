@@ -26,6 +26,7 @@ import os
 import tempfile
 
 from dulwich import porcelain
+from dulwich.repo import Repo
 
 from .. import DependencyMissing, TestCase
 
@@ -161,6 +162,93 @@ class PorcelainCherryPickTests(TestCase):
                     b"parent of " + theirs_label + b"\nHEAD\n" + theirs_label + b"\n",
                     f.read(),
                 )
+
+    def test_cherry_pick_follows_rename(self):
+        """Cherry-picking onto a branch that renamed the file merges there."""
+        if importlib.util.find_spec("merge3") is None:
+            raise DependencyMissing("merge3")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            porcelain.init(tmpdir)
+            os.makedirs(os.path.join(tmpdir, "dir"))
+            with open(os.path.join(tmpdir, "dir", "f.txt"), "wb") as f:
+                f.write(b"10\n20\n30\n40\n")
+            with open(os.path.join(tmpdir, "dir", "o.txt"), "wb") as f:
+                f.write(b"keep\n")
+            porcelain.add(tmpdir, paths=["dir"])
+            porcelain.commit(tmpdir, message=b"base")
+
+            # The commit to pick edits dir/f.txt.
+            porcelain.branch_create(tmpdir, "feature")
+            porcelain.checkout(tmpdir, "feature")
+            with open(os.path.join(tmpdir, "dir", "f.txt"), "wb") as f:
+                f.write(b"10\nT\n30\n40\n")
+            porcelain.add(tmpdir, paths=["dir"])
+            picked = porcelain.commit(tmpdir, message=b"edit f")
+
+            # Meanwhile master renames the file and changes something else.
+            porcelain.checkout(tmpdir, "master")
+            porcelain.mv(tmpdir, "dir/f.txt", "dir/g.txt")
+            with open(os.path.join(tmpdir, "dir", "o.txt"), "wb") as f:
+                f.write(b"keep\nand more\n")
+            porcelain.add(tmpdir, paths=["dir"])
+            porcelain.commit(tmpdir, message=b"rename f to g")
+
+            porcelain.cherry_pick(tmpdir, picked)
+
+            index = Repo(tmpdir).open_index()
+            self.assertEqual(
+                [b"dir/g.txt", b"dir/o.txt"],
+                sorted(path for path, _ in index.iteritems()),
+            )
+            with open(os.path.join(tmpdir, "dir", "g.txt"), "rb") as f:
+                self.assertEqual(b"10\nT\n30\n40\n", f.read())
+            with open(os.path.join(tmpdir, "dir", "o.txt"), "rb") as f:
+                self.assertEqual(b"keep\nand more\n", f.read())
+
+    def test_cherry_pick_conflict_records_index_stages(self):
+        """A conflicting cherry-pick leaves all three sides in the index."""
+        if importlib.util.find_spec("merge3") is None:
+            raise DependencyMissing("merge3")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            porcelain.init(tmpdir)
+            with open(os.path.join(tmpdir, "file1.txt"), "wb") as f:
+                f.write(b"Initial content\n")
+            porcelain.add(tmpdir, paths=["file1.txt"])
+            porcelain.commit(tmpdir, message=b"Initial commit")
+
+            porcelain.branch_create(tmpdir, "feature")
+            porcelain.checkout(tmpdir, "feature")
+            with open(os.path.join(tmpdir, "file1.txt"), "wb") as f:
+                f.write(b"Feature modification\n")
+            porcelain.add(tmpdir, paths=["file1.txt"])
+            feature_commit = porcelain.commit(tmpdir, message=b"Modify file on feature")
+
+            porcelain.checkout(tmpdir, "master")
+            with open(os.path.join(tmpdir, "file1.txt"), "wb") as f:
+                f.write(b"Master modification\n")
+            porcelain.add(tmpdir, paths=["file1.txt"])
+            porcelain.commit(tmpdir, message=b"Modify file on master")
+
+            with self.assertRaises(porcelain.Error):
+                porcelain.cherry_pick(tmpdir, feature_commit)
+
+            from dulwich.index import ConflictedIndexEntry
+
+            entry = Repo(tmpdir).open_index()[b"file1.txt"]
+            self.assertIsInstance(entry, ConflictedIndexEntry)
+            assert isinstance(entry, ConflictedIndexEntry)
+            self.assertIsNotNone(entry.ancestor)
+            self.assertIsNotNone(entry.this)
+            self.assertIsNotNone(entry.other)
+            # CHERRY_PICK_HEAD is written, MERGE_HEAD is not: this is not a merge.
+            self.assertTrue(
+                os.path.exists(os.path.join(tmpdir, ".git", "CHERRY_PICK_HEAD"))
+            )
+            self.assertFalse(
+                os.path.exists(os.path.join(tmpdir, ".git", "MERGE_HEAD"))
+            )
 
     def test_cherry_pick_root_commit(self):
         """Test cherry-pick of root commit (should fail)."""

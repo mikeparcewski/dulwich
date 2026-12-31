@@ -1739,7 +1739,13 @@ class RenameOptionsTests(unittest.TestCase):
         )
 
     def test_parse_strategy_options_rejects_bad_thresholds(self):
-        for option in ("find-renames=0", "find-renames=101", "find-renames=x"):
+        for option in (
+            "find-renames=0",
+            "find-renames=101",
+            "find-renames=x",
+            "find-renames=-5",
+            "find-renames=",
+        ):
             with self.assertRaises(ValueError, msg=option):
                 parse_strategy_options([option])
 
