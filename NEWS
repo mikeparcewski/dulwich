@@ -1,5 +1,12 @@
 1.2.23	UNRELEASED
 
+ * Three-way merges now follow renames, as ``git merge`` does by default: a
+   file that one side renamed and the other side changed is merged at the
+   name it moved to, and conflicts are reported there too. ``merge.renames``
+   and ``merge.renameLimit`` (with ``diff.renames`` and ``diff.renameLimit``
+   as fallbacks) configure this, and ``dulwich merge -X find-renames[=<n>]``
+   and ``-X no-renames`` override the configuration for one merge.
+
  * Drop support for Python 3.10. (Jelmer Vernooĳ)
 
  * Fix ``write_pack`` and ``write_pack_objects`` ignoring

@@ -47,8 +47,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol, TypedDict
 
+from dulwich.config import Config
 from dulwich.graph import find_merge_base
-from dulwich.merge import three_way_merge
+from dulwich.merge import rename_options, three_way_merge
 from dulwich.objects import Commit, ObjectID
 from dulwich.objectspec import parse_commit
 from dulwich.refs import HEADREF, Ref, local_branch_name, set_ref_from_raw
@@ -640,6 +641,19 @@ class MemoryRebaseStateManager:
         return self._todo
 
 
+def _config_stack_of(repo: object) -> Config | None:
+    """Return the repository's configuration stack, or None if it has none.
+
+    Rebasing works on an object store, which need not belong to a repository
+    that can read configuration; a merge then falls back to the defaults.
+    """
+    get_config_stack = getattr(repo, "get_config_stack", None)
+    if get_config_stack is None:
+        return None
+    config: Config | None = get_config_stack()
+    return config
+
+
 class Rebaser:
     """Handles git rebase operations."""
 
@@ -736,7 +750,11 @@ class Rebaser:
 
         # Perform three-way merge
         merged_tree, conflicts = three_way_merge(
-            self.object_store, parent, onto_commit, commit
+            self.object_store,
+            parent,
+            onto_commit,
+            commit,
+            renames=rename_options(_config_stack_of(self.repo)),
         )
 
         if conflicts:
@@ -1265,7 +1283,11 @@ def _squash_commits(
 
     # Perform three-way merge for the tree
     merged_tree, conflicts = three_way_merge(
-        repo.object_store, parent, previous_commit, commit_to_squash
+        repo.object_store,
+        parent,
+        previous_commit,
+        commit_to_squash,
+        renames=rename_options(_config_stack_of(repo)),
     )
 
     if conflicts:

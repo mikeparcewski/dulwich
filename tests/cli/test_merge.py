@@ -492,3 +492,83 @@ class CLIMergeTests(TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CLIMergeRenameTests(TestCase):
+    """The merge CLI passes -X strategy options through to the merge."""
+
+    def _repo_with_rename(self, tmpdir: str) -> bytes:
+        """Build a repository where master renamed dir/f.txt and theirs edited it."""
+        porcelain.init(tmpdir)
+        os.makedirs(os.path.join(tmpdir, "dir"))
+        with open(os.path.join(tmpdir, "dir", "f.txt"), "wb") as f:
+            f.write(b"10\n20\n30\n40\n")
+        with open(os.path.join(tmpdir, "dir", "o.txt"), "wb") as f:
+            f.write(b"keep\n")
+        porcelain.add(tmpdir, paths=["dir"])
+        porcelain.commit(tmpdir, message=b"base")
+
+        porcelain.branch_create(tmpdir, "theirs")
+        porcelain.checkout(tmpdir, "theirs")
+        with open(os.path.join(tmpdir, "dir", "f.txt"), "wb") as f:
+            f.write(b"10\nT\n30\n40\n")
+        porcelain.add(tmpdir, paths=["dir"])
+        theirs = porcelain.commit(tmpdir, message=b"edit f")
+
+        porcelain.checkout(tmpdir, "master")
+        porcelain.mv(tmpdir, "dir/f.txt", "dir/g.txt")
+        porcelain.commit(tmpdir, message=b"rename f to g")
+        return theirs
+
+    def _run_merge(self, tmpdir: str, theirs: bytes, *args: str) -> int:
+        """Run `dulwich merge` in tmpdir and return its exit status."""
+        old_cwd = os.getcwd()
+        os.chdir(tmpdir)
+        try:
+            return main(["merge", *args, theirs.decode()])
+        finally:
+            os.chdir(old_cwd)
+
+    def _index_paths(self, tmpdir: str) -> list[bytes]:
+        with Repo(tmpdir) as r:
+            return sorted(path for path, _ in r.open_index().iteritems())
+
+    def test_merge_cli_follows_rename_by_default(self):
+        """The CLI merge follows renames without any option."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            theirs = self._repo_with_rename(tmpdir)
+            self.assertEqual(0, self._run_merge(tmpdir, theirs))
+            self.assertEqual([b"dir/g.txt", b"dir/o.txt"], self._index_paths(tmpdir))
+
+    def test_merge_cli_no_renames(self):
+        """-X no-renames stops the CLI merge from following renames."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            theirs = self._repo_with_rename(tmpdir)
+            self.assertEqual(1, self._run_merge(tmpdir, theirs, "-X", "no-renames"))
+            self.assertEqual(
+                [b"dir/f.txt", b"dir/g.txt", b"dir/o.txt"], self._index_paths(tmpdir)
+            )
+
+    def test_merge_cli_find_renames_with_threshold(self):
+        """-X find-renames=<n> is accepted by the CLI."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            theirs = self._repo_with_rename(tmpdir)
+            self.assertEqual(
+                0, self._run_merge(tmpdir, theirs, "-X", "find-renames=50")
+            )
+            self.assertEqual([b"dir/g.txt", b"dir/o.txt"], self._index_paths(tmpdir))
+
+    def test_merge_cli_long_strategy_option(self):
+        """--strategy-option is the long form of -X."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            theirs = self._repo_with_rename(tmpdir)
+            self.assertEqual(
+                1,
+                self._run_merge(tmpdir, theirs, "--strategy-option", "no-renames"),
+            )
+
+    def test_merge_cli_bad_threshold(self):
+        """A threshold that git would refuse is refused here too."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            theirs = self._repo_with_rename(tmpdir)
+            self.assertEqual(1, self._run_merge(tmpdir, theirs, "-X", "find-renames=0"))

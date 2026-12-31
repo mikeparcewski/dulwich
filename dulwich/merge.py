@@ -19,24 +19,42 @@
 # License, Version 2.0.
 #
 
-"""Git merge implementation."""
+"""Git merge implementation.
+
+Merges follow renames the way ``git merge`` does: when one side moves or
+renames a file and the other side changes it, the change is applied to the
+name the file moved to, and a conflict is reported at that name.  Renames
+are found by comparing the contents of the two sides against the common
+ancestor, at 50 percent similarity or better by default.
+
+The behaviour is configured the way git's is, through ``merge.renames``
+(falling back to ``diff.renames``) and ``merge.renameLimit`` (falling back
+to ``diff.renameLimit``); see :class:`RenameOptions`.  Callers that want to
+override the configuration for one merge pass :class:`RenameOverrides`, as
+``dulwich merge -X no-renames`` does.
+"""
 
 __all__ = [
+    "DEFAULT_RENAME_THRESHOLD",
     "MergeConflict",
     "MergeConflictInfo",
     "Merger",
+    "RenameOptions",
+    "RenameOverrides",
     "make_merge3",
     "merge_blobs",
     "octopus_merge",
+    "parse_strategy_options",
     "recursive_merge",
+    "rename_options",
     "three_way_merge",
     "write_merge_labels",
 ]
 
 import stat
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import merge3
@@ -50,9 +68,20 @@ else:
 
 from dulwich.attrs import GitAttributes
 from dulwich.config import Config
+from dulwich.diff_tree import CHANGE_RENAME, RenameDetector
 from dulwich.merge_drivers import get_merge_driver_registry
 from dulwich.object_store import BaseObjectStore
 from dulwich.objects import S_ISGITLINK, Blob, Commit, ObjectID, Tree, is_blob, is_tree
+
+# Similarity below which two blobs are not considered the same file. Git's
+# default for merges is 50 percent; dulwich's diff default is stricter, but
+# merging follows git here.
+DEFAULT_RENAME_THRESHOLD = 50
+
+# Values git accepts for diff.renames/merge.renames. "copies" and "log" also
+# mean that renames are detected, they only add copy detection or log output.
+_RENAME_TRUE_VALUES = frozenset((b"true", b"yes", b"on", b"1", b"copies", b"log"))
+_RENAME_FALSE_VALUES = frozenset((b"false", b"no", b"off", b"0"))
 
 
 def write_merge_labels(
@@ -96,6 +125,202 @@ def make_merge3(
             "Install it with: pip install merge3"
         )
     return merge3.Merge3(base, a, b, is_cherrypick, sequence_matcher)
+
+
+@dataclass(frozen=True)
+class RenameOptions:
+    """Resolved rename detection settings for a merge.
+
+    Attributes:
+      enabled: Whether renames are followed at all.
+      threshold: Minimum similarity, as a percentage of 0-100, for two blobs
+        to be considered the same file that moved.
+      limit: Maximum number of added and deleted files to compare when
+        looking for renames with changed content, or None for no limit. The
+        detector compares at most ``limit ** 2`` pairs, so this bounds the
+        work done for large changes. Git leaves the merge limit unset, and so
+        does this: finding renames among many changed files is quadratic in
+        pure Python, and ``merge.renameLimit`` is there for anyone who needs
+        to bound it.
+    """
+
+    enabled: bool = True
+    threshold: int = DEFAULT_RENAME_THRESHOLD
+    limit: int | None = None
+
+    @classmethod
+    def from_config(cls, config: Config | None = None) -> "RenameOptions":
+        """Build the settings from a git configuration.
+
+        ``merge.renames`` overrides ``diff.renames``, and ``merge.renameLimit``
+        overrides ``diff.renameLimit``, as in git. Neither set means renames
+        are followed at the default threshold and limit.
+
+        Args:
+          config: Configuration to read, or None for the defaults
+
+        Returns:
+          The resolved options
+        """
+        return cls(
+            enabled=_config_renames(config),
+            threshold=DEFAULT_RENAME_THRESHOLD,
+            limit=_config_rename_limit(config),
+        )
+
+
+def _config_value(
+    config: Config | None, section: tuple[str, ...], name: str
+) -> bytes | None:
+    """Return the raw value of a configuration setting, or None if unset."""
+    if config is None:
+        return None
+    try:
+        value = config.get(section, name)
+    except KeyError:
+        return None
+    if isinstance(value, str):
+        value = value.encode()
+    return value
+
+
+def _config_renames(config: Config | None) -> bool:
+    """Return whether renames should be detected, per merge.renames/diff.renames."""
+    for section in (("merge",), ("diff",)):
+        value = _config_value(config, section, "renames")
+        if value is not None:
+            value = value.strip().lower()
+            if value in _RENAME_TRUE_VALUES:
+                return True
+            if value in _RENAME_FALSE_VALUES:
+                return False
+            raise ValueError(f"not a valid boolean string: {value!r}")
+    return True
+
+
+def _config_rename_limit(config: Config | None) -> int | None:
+    """Return the rename limit, per merge.renameLimit/diff.renameLimit."""
+    for section in (("merge",), ("diff",)):
+        value = _config_value(config, section, "renamelimit")
+        if value is not None:
+            limit = int(value.strip())
+            if limit < 0:
+                raise ValueError(f"negative rename limit: {limit}")
+            # Git treats a limit of 0 as "no limit".
+            return limit or None
+    # Git does not bound rename detection while merging unless it is asked
+    # to, however many files moved.
+    return None
+
+
+@dataclass(frozen=True)
+class RenameOverrides:
+    """Rename settings given explicitly by a caller, overriding the config.
+
+    Only the fields that are not None are applied on top of
+    :meth:`RenameOptions.from_config`. As in the configuration, a limit of 0
+    means no limit.
+    """
+
+    enabled: bool | None = None
+    threshold: int | None = None
+    limit: int | None = None
+
+    def apply(self, options: RenameOptions) -> RenameOptions:
+        """Return ``options`` with these overrides applied.
+
+        Args:
+          options: Settings to start from
+
+        Returns:
+          The settings with each non-None override in place
+        """
+        return RenameOptions(
+            enabled=options.enabled if self.enabled is None else self.enabled,
+            threshold=(options.threshold if self.threshold is None else self.threshold),
+            limit=(
+                options.limit
+                if self.limit is None
+                else (None if self.limit == 0 else self.limit)
+            ),
+        )
+
+
+def rename_options(
+    config: Config | None = None, overrides: RenameOverrides | None = None
+) -> RenameOptions:
+    """Resolve the rename settings for a merge.
+
+    Args:
+      config: Configuration to read
+      overrides: Explicit settings, which win over the configuration
+
+    Returns:
+      The resolved options
+    """
+    options = RenameOptions.from_config(config)
+    if overrides is None:
+        return options
+    return overrides.apply(options)
+
+
+def _parse_similarity(text: str) -> int | None:
+    """Return the percentage ``text`` names, or None if it is not one.
+
+    A similarity is a whole number of percent between 1 and 100.  Git answers
+    a value outside that range inconsistently -- it takes ``0`` for the default
+    and follows every rename above 100 -- so this refuses them instead, and
+    says so.
+    """
+    try:
+        score = int(text)
+    except ValueError:
+        return None
+    if not 1 <= score <= 100:
+        return None
+    return score
+
+
+def parse_strategy_options(
+    options: Sequence[bytes | str] | None,
+) -> RenameOverrides | None:
+    """Parse ``git merge -X`` style strategy options.
+
+    ``find-renames`` and ``no-renames`` are understood, with an optional
+    similarity threshold written as ``find-renames=90`` or ``find-renames=90%``.
+    Options this does not know about are ignored, as git ignores strategy
+    options it has no use for.
+
+    Args:
+      options: The options as passed to ``-X``, each without the ``-X`` itself;
+        None when the option was not given at all
+
+    Returns:
+      The overrides they describe, empty if none were recognised, or None if no
+      options were given
+
+    Raises:
+      ValueError: If a threshold is not a percentage between 1 and 100
+    """
+    if options is None:
+        return None
+    enabled: bool | None = None
+    threshold: int | None = None
+    for option in options:
+        if isinstance(option, bytes):
+            option = option.decode()
+        name, sep, value = option.partition("=")
+        if name == "no-renames":
+            enabled = False
+        elif name == "find-renames":
+            enabled = True
+            if sep:
+                digits = value.rstrip("%").strip()
+                score = _parse_similarity(digits)
+                if score is None:
+                    raise ValueError(f"invalid rename similarity: {option!r}")
+                threshold = score
+    return RenameOverrides(enabled=enabled, threshold=threshold)
 
 
 class MergeConflict(Exception):
@@ -341,6 +566,180 @@ def merge_blobs(
     return _merge3_to_bytes(m, ours_label=ours_label, theirs_label=theirs_label)
 
 
+def _flatten_tree(
+    object_store: BaseObjectStore, tree: Tree, prefix: bytes = b""
+) -> dict[bytes, tuple[int, ObjectID]]:
+    """Return the recursive contents of a tree as ``{full path: (mode, sha)}``.
+
+    Args:
+        object_store: Object store to read subtrees from
+        tree: Tree to flatten
+        prefix: Path of the tree within the repository
+
+    Returns:
+        Mapping of full paths to ``(mode, sha)``; empty directories are not
+        represented, as git does not store them
+    """
+    result: dict[bytes, tuple[int, ObjectID]] = {}
+    for entry in tree.items():
+        assert entry.path is not None
+        path = prefix + entry.path if not prefix else prefix + b"/" + entry.path
+        if stat.S_ISDIR(entry.mode):
+            result.update(
+                _flatten_tree(object_store, _load_tree(object_store, entry.sha), path)
+            )
+        else:
+            result[path] = (entry.mode, entry.sha)
+    return result
+
+
+def _load_tree(object_store: BaseObjectStore, sha: ObjectID) -> Tree:
+    """Load a tree object, checking its type.
+
+    Args:
+        object_store: Object store to read from
+        sha: SHA of the tree
+
+    Returns:
+        The tree
+
+    Raises:
+        TypeError: If the object is not a tree
+    """
+    obj = object_store[sha]
+    if not is_tree(obj):
+        raise TypeError(f"Expected tree for {sha!r}, got {obj.type_name.decode()}")
+    assert isinstance(obj, Tree)
+    return obj
+
+
+def _build_tree(
+    object_store: BaseObjectStore, entries: dict[bytes, tuple[int, ObjectID]]
+) -> Tree:
+    """Build a tree, and any subtrees it needs, from full paths.
+
+    Args:
+        object_store: Object store to add the new trees to
+        entries: Mapping of full paths to ``(mode, sha)``
+
+    Returns:
+        The root tree; empty directories are not created
+    """
+
+    def build(names: dict[bytes, Any]) -> Tree:
+        tree = Tree()
+        for name in sorted(names):
+            value = names[name]
+            if isinstance(value, dict):
+                subtree = build(value)
+                object_store.add_object(subtree)
+                tree.add(name, 0o040000, subtree.id)
+            else:
+                tree.add(name, value[0], value[1])
+        return tree
+
+    root: dict[bytes, Any] = {}
+    for path, value in entries.items():
+        parts = path.split(b"/")
+        node = root
+        for part in parts[:-1]:
+            child = node.setdefault(part, {})
+            if not isinstance(child, dict):
+                raise ValueError(f"{path!r} is both a file and a directory")
+            node = child
+        node[parts[-1]] = value
+    tree = build(root)
+    object_store.add_object(tree)
+    return tree
+
+
+@dataclass
+class _RenamePlan:
+    """How renames found on either side of a merge are to be applied.
+
+    A rename that is followed is folded back onto the name it had in the base:
+    the side that moved the file gets a tree where the file sits at its old
+    path again, so the ordinary three-way merge can merge the two sides' changes
+    to it. ``followed`` maps old paths to new paths for every rename that is
+    followed, and the result of the merge is moved back through it.
+    """
+
+    store: BaseObjectStore
+    # old path -> new path, for renames that are followed
+    followed: dict[bytes, bytes]
+    # new path -> old path, for folding one side back onto base names
+    ours_moves: dict[bytes, bytes]
+    theirs_moves: dict[bytes, bytes]
+    # old path -> mode to use for the folded entry, when only one side changed
+    # the mode and the other did not
+    ours_modes: dict[bytes, int] = field(default_factory=dict)
+    theirs_modes: dict[bytes, int] = field(default_factory=dict)
+    # Conflicts the merge itself cannot see, because neither side is folded:
+    # a file that moved to two names, and a file that moved where the other
+    # side deleted it.
+    conflicts: list[MergeConflictInfo] = field(default_factory=list)
+
+    def folded(
+        self,
+        tree: Tree,
+        moves: dict[bytes, bytes],
+        modes: dict[bytes, int],
+    ) -> Tree:
+        """Return a copy of a tree with renamed entries moved back to base names.
+
+        Args:
+            tree: Tree to copy
+            moves: Mapping of new path to old path
+            modes: Mapping of old path to a mode to write for the moved entry
+
+        Returns:
+            The rewritten tree, or ``tree`` itself if nothing moves
+        """
+        if not moves and not modes:
+            return tree
+        entries = _flatten_tree(self.store, tree)
+        changed = False
+        for new, old in moves.items():
+            if new not in entries:
+                continue
+            mode, sha = entries.pop(new)
+            entries[old] = (modes.get(old, mode), sha)
+            changed = True
+        for old, mode in modes.items():
+            if old in entries and entries[old][0] != mode:
+                entries[old] = (mode, entries[old][1])
+                changed = True
+        if not changed:
+            return tree
+        return _build_tree(self.store, entries)
+
+    def unfold(self, tree: Tree) -> Tree:
+        """Move merged entries from base names back to the names they moved to.
+
+        Args:
+            tree: Merged tree
+
+        Returns:
+            The rewritten tree, or ``tree`` itself if nothing moves
+        """
+        if not self.followed:
+            return tree
+        entries = _flatten_tree(self.store, tree)
+        for old, new in self.followed.items():
+            if old not in entries:
+                continue
+            if new in entries:
+                # Cannot happen for a rename that was followed, but losing the
+                # entry here would lose content, so leave it alone.
+                continue
+            entries[new] = entries.pop(old)
+        return _build_tree(self.store, entries)
+
+    def translated(self, path: bytes) -> bytes:
+        """Return the name a path found in a folded tree has after unfolding."""
+        return self.followed.get(path, path)
+
+
 class Merger:
     """Handles git merge operations."""
 
@@ -351,6 +750,7 @@ class Merger:
         config: Config | None = None,
         ours_label: bytes = b"ours",
         theirs_label: bytes = b"theirs",
+        renames: RenameOptions | RenameOverrides | None = None,
     ) -> None:
         """Initialize merger.
 
@@ -360,12 +760,21 @@ class Merger:
             config: Optional Config object for loading merge driver configuration
             ours_label: Label for the ``<<<<<<<`` conflict marker
             theirs_label: Label for the ``>>>>>>>`` conflict marker
+            renames: Rename settings to use instead of the ones from
+                ``config``. A :class:`RenameOptions` is used as given, a
+                :class:`RenameOverrides` is applied on top of the configuration.
         """
         self.object_store = object_store
         self.gitattributes = gitattributes
         self.config = config
         self.ours_label = ours_label
         self.theirs_label = theirs_label
+        if isinstance(renames, RenameOverrides):
+            self.renames = renames.apply(RenameOptions.from_config(config))
+        elif renames is None:
+            self.renames = RenameOptions.from_config(config)
+        else:
+            self.renames = renames
         self.conflict_info: dict[bytes, MergeConflictInfo] = {}
 
     def merge_blobs(
@@ -406,6 +815,12 @@ class Merger:
         sides of a directory are merged rather than reported as a directory
         conflict.
 
+        Files that one side renamed and the other side changed are followed:
+        the changes are merged into the file under the name it was renamed to,
+        as git does by default. Set ``renames`` to a disabled
+        :class:`RenameOptions`, or ``merge.renames = false``, to merge on paths
+        alone.
+
         Args:
             base_tree: Common ancestor tree (can be None for no common ancestor)
             ours_tree: Our version of the tree
@@ -413,8 +828,216 @@ class Merger:
 
         Returns:
             tuple of (merged_tree, list_of_conflicted_paths)
+
+        After the call, ``conflict_info`` describes this merge alone; a merger
+        reused for another merge starts each one clean.
         """
-        return self._merge_trees(base_tree, ours_tree, theirs_tree, b"")
+        # ``conflict_info`` describes this merge and no other, so a merger used
+        # for more than one starts each one clean.
+        self.conflict_info = {}
+        if not self.renames.enabled or base_tree is None:
+            return self._merge_trees(base_tree, ours_tree, theirs_tree, b"")
+        plan = self._rename_plan(base_tree, ours_tree, theirs_tree)
+        if plan is None:
+            return self._merge_trees(base_tree, ours_tree, theirs_tree, b"")
+        return self._merge_trees_with_renames(plan, base_tree, ours_tree, theirs_tree)
+
+    def _detect_renames(self, base_tree: Tree, side_tree: Tree) -> dict[bytes, bytes]:
+        """Find the files one side renamed.
+
+        Args:
+            base_tree: Common ancestor tree
+            side_tree: One side of the merge
+
+        Returns:
+            Mapping of old path to new path for every rename detected
+        """
+        detector = RenameDetector(
+            self.object_store,
+            rename_threshold=self.renames.threshold,
+            max_files=self.renames.limit,
+            find_copies_harder=False,
+        )
+        renames = {}
+        for change in detector.changes_with_renames(base_tree.id, side_tree.id):
+            if change.type != CHANGE_RENAME:
+                continue
+            if change.old is None or change.new is None:
+                continue
+            assert change.old.path is not None and change.new.path is not None
+            renames[change.old.path] = change.new.path
+        return renames
+
+    def _rename_plan(
+        self, base_tree: Tree, ours_tree: Tree, theirs_tree: Tree
+    ) -> _RenamePlan | None:
+        """Work out which renames to follow and how to fold the two sides.
+
+        A rename is followed when the name it moved to is free on the other
+        side, so that the merge sees one file that both sides changed. When the
+        other side has its own claim on that name there is nothing to merge and
+        no way to say which name wins, so the rename is left alone and the
+        ordinary merge reports the conflict.
+
+        Args:
+            base_tree: Common ancestor tree
+            ours_tree: Our version of the tree
+            theirs_tree: Their version of the tree
+
+        Returns:
+            The plan, or None if there is no rename to follow
+        """
+        ours_renames = self._detect_renames(base_tree, ours_tree)
+        theirs_renames = self._detect_renames(base_tree, theirs_tree)
+        if not ours_renames and not theirs_renames:
+            return None
+
+        ours_entries = _flatten_tree(self.object_store, ours_tree)
+        theirs_entries = _flatten_tree(self.object_store, theirs_tree)
+        base_entries = _flatten_tree(self.object_store, base_tree)
+
+        followed: dict[bytes, bytes] = {}
+        conflicts: list[MergeConflictInfo] = []
+        for old in sorted(set(ours_renames) | set(theirs_renames)):
+            our_new = ours_renames.get(old)
+            their_new = theirs_renames.get(old)
+            ancestor = base_entries.get(old, (None, None))
+            if our_new is not None and their_new is not None:
+                if our_new == their_new:
+                    # Both sides moved the file to the same name; merging the
+                    # two versions of it is not a conflict in itself.
+                    followed[old] = our_new
+                    continue
+                # Two different names, both of which have to be resolved. The
+                # merge keeps both files, since neither side has the old name
+                # any more, but it cannot know they are the same file.
+                conflicts.append(
+                    MergeConflictInfo(
+                        path=our_new,
+                        ancestor=ancestor,
+                        ours=ours_entries.get(our_new, (None, None)),
+                        theirs=(None, None),
+                    )
+                )
+                conflicts.append(
+                    MergeConflictInfo(
+                        path=their_new,
+                        ancestor=ancestor,
+                        ours=(None, None),
+                        theirs=theirs_entries.get(their_new, (None, None)),
+                    )
+                )
+                continue
+            if our_new is not None:
+                if our_new in theirs_entries:
+                    # Their side has its own claim on that name, so there is
+                    # nothing to merge; the merge itself reports the conflict.
+                    continue
+                if old not in theirs_entries:
+                    # They deleted the file we renamed. Folding the rename away
+                    # would hide the deletion and drop the file, so keep both
+                    # names as they are and record the conflict at the new one.
+                    conflicts.append(
+                        MergeConflictInfo(
+                            path=our_new,
+                            ancestor=ancestor,
+                            ours=ours_entries.get(our_new, (None, None)),
+                            theirs=(None, None),
+                        )
+                    )
+                    continue
+                followed[old] = our_new
+            elif their_new is not None:
+                if their_new in ours_entries:
+                    continue
+                if old not in ours_entries:
+                    conflicts.append(
+                        MergeConflictInfo(
+                            path=their_new,
+                            ancestor=ancestor,
+                            ours=(None, None),
+                            theirs=theirs_entries.get(their_new, (None, None)),
+                        )
+                    )
+                    continue
+                followed[old] = their_new
+
+        if not followed and not conflicts:
+            return None
+
+        plan = _RenamePlan(
+            store=self.object_store,
+            followed=followed,
+            ours_moves={
+                new: old for old, new in followed.items() if old in ours_renames
+            },
+            theirs_moves={
+                new: old for old, new in followed.items() if old in theirs_renames
+            },
+            conflicts=conflicts,
+        )
+
+        # A mode change that comes with a rename is not a conflict of its own:
+        # when only one side changed the mode, that side's mode is the one that
+        # survives. Write it into the folded copy of the other side so the
+        # merge below does not see two different modes for one file.
+        for old, new in followed.items():
+            base_mode = base_entries.get(old, (None, None))[0]
+            our_entry = ours_entries.get(ours_renames.get(old, old))
+            their_entry = theirs_entries.get(theirs_renames.get(old, old))
+            our_mode = our_entry[0] if our_entry is not None else None
+            their_mode = their_entry[0] if their_entry is not None else None
+            if our_mode is None or their_mode is None or our_mode == their_mode:
+                continue
+            if our_mode == base_mode:
+                # Theirs changed the mode; put it in our folded copy so the
+                # merge does not see two modes for one file.
+                plan.ours_modes[old] = their_mode
+            elif their_mode == base_mode:
+                plan.theirs_modes[old] = our_mode
+        return plan
+
+    def _merge_trees_with_renames(
+        self,
+        plan: _RenamePlan,
+        base_tree: Tree,
+        ours_tree: Tree,
+        theirs_tree: Tree,
+    ) -> tuple[Tree, list[bytes]]:
+        """Merge two trees whose renames have been folded onto base names.
+
+        Args:
+            plan: The plan worked out by :meth:`_rename_plan`
+            base_tree: Common ancestor tree
+            ours_tree: Our version of the tree
+            theirs_tree: Their version of the tree
+
+        Returns:
+            tuple of (merged_tree, list_of_conflicted_paths), with conflicted
+            paths named as they are after the merge
+        """
+        ours_n = plan.folded(ours_tree, plan.ours_moves, plan.ours_modes)
+        theirs_n = plan.folded(theirs_tree, plan.theirs_moves, plan.theirs_modes)
+        merged, conflicts = self._merge_trees(base_tree, ours_n, theirs_n, b"")
+
+        for info in plan.conflicts:
+            # Neither of these renames was folded, so the merge kept both files
+            # and never saw that they are the same file.
+            self._record_conflict(info.path, info.ancestor, info.ours, info.theirs)
+            conflicts.append(info.path)
+
+        merged = plan.unfold(merged)
+        translated: dict[bytes, None] = {}
+        for path in conflicts:
+            translated[plan.translated(path)] = None
+        conflicts[:] = sorted(translated)
+        if self.conflict_info:
+            translated_info = {
+                plan.translated(path): replace(conflict, path=plan.translated(path))
+                for path, conflict in self.conflict_info.items()
+            }
+            self.conflict_info = translated_info
+        return merged, conflicts
 
     def _load_tree(self, sha: ObjectID) -> Tree:
         obj = self.object_store[sha]
@@ -745,6 +1368,7 @@ def recursive_merge(
     merger: "Merger | None" = None,
     ours_label: bytes = b"ours",
     theirs_label: bytes = b"theirs",
+    renames: RenameOptions | RenameOverrides | None = None,
 ) -> tuple[Tree, list[bytes]]:
     """Perform a recursive merge with multiple merge bases.
 
@@ -772,6 +1396,9 @@ def recursive_merge(
             ``merger`` is provided)
         theirs_label: Label for the ``>>>>>>>`` conflict marker (ignored if
             ``merger`` is provided)
+        renames: Rename settings; see :class:`RenameOptions`. The merges that
+            build a virtual merge base have no common ancestor of their own and
+            so never follow renames; only the final merge does.
 
     Returns:
         tuple of (merged_tree, list_of_conflicted_paths)
@@ -788,6 +1415,7 @@ def recursive_merge(
             merger=merger,
             ours_label=ours_label,
             theirs_label=theirs_label,
+            renames=renames,
         )
     elif len(merge_bases) == 1:
         # Single merge base - simple three-way merge
@@ -806,6 +1434,7 @@ def recursive_merge(
             merger=merger,
             ours_label=ours_label,
             theirs_label=theirs_label,
+            renames=renames,
         )
     else:
         # Multiple merge bases - need to create a virtual merge base
@@ -862,6 +1491,7 @@ def recursive_merge(
             merger=merger,
             ours_label=ours_label,
             theirs_label=theirs_label,
+            renames=renames,
         )
 
 
@@ -875,6 +1505,7 @@ def three_way_merge(
     merger: "Merger | None" = None,
     ours_label: bytes = b"ours",
     theirs_label: bytes = b"theirs",
+    renames: RenameOptions | RenameOverrides | None = None,
 ) -> tuple[Tree, list[bytes]]:
     """Perform a three-way merge between commits.
 
@@ -890,6 +1521,9 @@ def three_way_merge(
             the call and ``gitattributes``/``config``/labels are ignored.
         ours_label: Label for the ``<<<<<<<`` conflict marker
         theirs_label: Label for the ``>>>>>>>`` conflict marker
+        renames: Rename settings; see :class:`RenameOptions`. Ignored if
+            ``merger`` is provided. Files that one side renamed and the other
+            changed are followed by default.
 
     Returns:
         tuple of (merged_tree, list_of_conflicted_paths)
@@ -901,6 +1535,7 @@ def three_way_merge(
             config,
             ours_label=ours_label,
             theirs_label=theirs_label,
+            renames=renames,
         )
 
     base_tree = None
@@ -936,6 +1571,7 @@ def octopus_merge(
     other_commits: list[Commit],
     gitattributes: GitAttributes | None = None,
     config: Config | None = None,
+    renames: RenameOptions | RenameOverrides | None = None,
 ) -> tuple[Tree, list[bytes]]:
     """Perform an octopus merge of multiple commits.
 
@@ -950,6 +1586,9 @@ def octopus_merge(
         other_commits: List of commits to merge (theirs)
         gitattributes: Optional GitAttributes object for checking merge drivers
         config: Optional Config object for loading merge driver configuration
+        renames: Rename settings for each pairwise merge; see
+            :class:`RenameOptions`. Files that one side renamed and another
+            changed are followed by default.
 
     Returns:
         tuple of (merged_tree, list_of_conflicted_paths)
@@ -986,6 +1625,7 @@ def octopus_merge(
             other_commit,
             gitattributes,
             config,
+            renames=renames,
         )
 
         # Octopus merge refuses to proceed if there are conflicts

@@ -596,6 +596,10 @@ Diff/Merge/Status
 ------------------
 
 * ✓ ``merge.<name>.driver`` - Merge driver command
+* ✓ ``merge.renames`` - Follow renames in merges, falling back to
+  ``diff.renames``
+* ✓ ``merge.renameLimit`` - Rename detection limit for merges, falling back to
+  ``diff.renameLimit``
 * ✗ ``diff.algorithm`` - Diff algorithm (patience, histogram, etc.)
 * ✗ ``diff.context`` - Default context lines
 * ✗ ``diff.external`` - External diff tool

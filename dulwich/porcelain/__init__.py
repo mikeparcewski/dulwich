@@ -348,7 +348,7 @@ if TYPE_CHECKING:
     from ..filter_branch import CommitData
     from ..gc import GCStats
     from ..maintenance import MaintenanceResult
-    from ..merge import MergeConflictInfo
+    from ..merge import MergeConflictInfo, RenameOverrides
     from ..objects import RawObjectID
 from ..archive import tar_stream
 from ..bisect import BisectState
@@ -7341,22 +7341,18 @@ def _write_pending_conflict_state(
     write_merge_labels(r, base_label, ours_label, theirs_label)
 
 
-def _record_merge_conflicts(
-    r: Repo,
-    conflict_info: "Mapping[bytes, MergeConflictInfo]",
-    merge_commit_id: ObjectID,
-    message: bytes | str | None,
-    *,
-    base_label: bytes,
-    ours_label: bytes,
-    theirs_label: bytes,
+def _write_conflicted_index(
+    r: Repo, conflict_info: "Mapping[bytes, MergeConflictInfo]"
 ) -> None:
-    """Rewrite the index and merge state files for a conflicted merge.
+    """Replace the index entries of conflicted paths with stage 1/2/3 entries.
 
-    For each conflicted path, replace the index entry with stage 1/2/3
-    entries describing the ancestor, ours, and theirs blobs. Also write
-    MERGE_HEAD, MERGE_MSG and MERGE_LABELS so ``git commit`` can pick up
-    where dulwich left off.
+    Each stage describes one side of the conflict: the ancestor, ours, and
+    theirs. A side that does not exist, because the path was added or deleted
+    on it, leaves that stage empty.
+
+    Args:
+      r: Open repository object
+      conflict_info: Conflicted paths mapped to the three sides of each
     """
     from ..index import ConflictedIndexEntry, IndexEntry
 
@@ -7384,6 +7380,26 @@ def _record_merge_conflicts(
         )
     index.write()
 
+
+def _record_merge_conflicts(
+    r: Repo,
+    conflict_info: "Mapping[bytes, MergeConflictInfo]",
+    merge_commit_id: ObjectID,
+    message: bytes | str | None,
+    *,
+    base_label: bytes,
+    ours_label: bytes,
+    theirs_label: bytes,
+) -> None:
+    """Rewrite the index and merge state files for a conflicted merge.
+
+    For each conflicted path, replace the index entry with stage 1/2/3
+    entries describing the ancestor, ours, and theirs blobs. Also write
+    MERGE_HEAD, MERGE_MSG and MERGE_LABELS so ``git commit`` can pick up
+    where dulwich left off.
+    """
+    _write_conflicted_index(r, conflict_info)
+
     if message is None:
         msg_bytes = f"Merge commit '{merge_commit_id.decode()[:7]}'\n".encode()
     else:
@@ -7409,6 +7425,7 @@ def _do_merge(
     committer: bytes | None = None,
     env: Mapping[str, str] | None = None,
     theirs_label: bytes | None = None,
+    renames: "RenameOverrides | None" = None,
 ) -> tuple[ObjectID | None, list[bytes]]:
     """Internal merge implementation that operates on an open repository.
 
@@ -7423,13 +7440,15 @@ def _do_merge(
       env: Environment to read the user identity from (defaults to os.environ)
       theirs_label: Optional conflict marker label for the incoming side
         (defaults to ``merge_commit_id``)
+      renames: Optional settings that override the repository's rename
+        configuration for this merge
 
     Returns:
       Tuple of (merge_commit_sha, conflicts) where merge_commit_sha is None
       if no_commit=True or there were conflicts
     """
     from ..graph import find_merge_base
-    from ..merge import Merger, recursive_merge
+    from ..merge import Merger, recursive_merge, rename_options
 
     # Get HEAD commit
     try:
@@ -7494,6 +7513,7 @@ def _do_merge(
         config,
         ours_label=ours_label,
         theirs_label=resolved_theirs_label,
+        renames=rename_options(r.get_config_stack(), renames),
     )
     merged_tree, conflicts = recursive_merge(
         r.object_store,
@@ -7584,6 +7604,7 @@ def _do_octopus_merge(
     author: bytes | None = None,
     committer: bytes | None = None,
     env: Mapping[str, str] | None = None,
+    renames: "RenameOverrides | None" = None,
 ) -> tuple[ObjectID | None, list[bytes]]:
     """Internal octopus merge implementation that operates on an open repository.
 
@@ -7596,13 +7617,15 @@ def _do_octopus_merge(
       author: Optional author for merge commit
       committer: Optional committer for merge commit
       env: Environment to read the user identity from (defaults to os.environ)
+      renames: Optional settings that override the repository's rename
+        configuration for this merge
 
     Returns:
       Tuple of (merge_commit_sha, conflicts) where merge_commit_sha is None
       if no_commit=True or there were conflicts
     """
     from ..graph import find_octopus_base
-    from ..merge import octopus_merge
+    from ..merge import octopus_merge, rename_options
 
     # Get HEAD commit
     try:
@@ -7650,7 +7673,15 @@ def _do_octopus_merge(
     gitattributes = r.get_gitattributes()
     config = r.get_config()
     merged_tree, conflicts = octopus_merge(
-        r.object_store, merge_bases, head_commit, other_commits, gitattributes, config
+        r.object_store,
+        merge_bases,
+        head_commit,
+        other_commits,
+        gitattributes,
+        config,
+        # The rename settings come from the whole config stack, while the merge
+        # drivers keep using the repository's own config file, as elsewhere.
+        renames=rename_options(r.get_config_stack(), renames),
     )
 
     # Add merged tree to object store
@@ -7724,6 +7755,7 @@ def merge(
     author: bytes | None = None,
     committer: bytes | None = None,
     env: Mapping[str, str] | None = None,
+    strategy_options: Sequence[bytes | str] | None = None,
 ) -> tuple[bytes | None, list[bytes]]:
     """Merge one or more commits into the current branch.
 
@@ -7737,6 +7769,10 @@ def merge(
       author: Optional author for merge commit
       committer: Optional committer for merge commit
       env: Environment to read the user identity from (defaults to os.environ)
+      strategy_options: Strategy options as passed to ``git merge -X``, such as
+        ``find-renames`` or ``no-renames``. They override the repository's
+        rename configuration for this merge; options that are not understood
+        are ignored.
 
     Returns:
       Tuple of (merge_commit_sha, conflicts) where merge_commit_sha is None
@@ -7744,7 +7780,12 @@ def merge(
 
     Raises:
       Error: If there is no HEAD reference or commit cannot be found
+      ValueError: If a strategy option is not valid
     """
+    from ..merge import parse_strategy_options
+
+    renames = parse_strategy_options(strategy_options)
+
     with open_repo_closing(repo) as r:
         # Handle both single commit and multiple commits
         if isinstance(committish, list | tuple):
@@ -7770,6 +7811,7 @@ def merge(
                     committer,
                     env,
                     theirs_label=_committish_label(committish[0], merge_commit_ids[0]),
+                    renames=renames,
                 )
             else:
                 # Multiple commits, use octopus merge
@@ -7782,6 +7824,7 @@ def merge(
                     author,
                     committer,
                     env,
+                    renames=renames,
                 )
         else:
             # Single commit - use regular merge
@@ -7804,6 +7847,7 @@ def merge(
                 committer,
                 env,
                 theirs_label=_committish_label(single_committish, merge_commit_id),
+                renames=renames,
             )
 
         # Trigger auto GC if needed
@@ -7864,7 +7908,7 @@ def merge_tree(
     Raises:
       KeyError: If any of the tree-ish arguments cannot be resolved
     """
-    from ..merge import Merger
+    from ..merge import Merger, rename_options
 
     with open_repo_closing(repo) as r:
         # Resolve tree-ish arguments to actual trees
@@ -7872,10 +7916,17 @@ def merge_tree(
         ours = parse_tree(r, our_tree)
         theirs = parse_tree(r, their_tree)
 
-        # Perform the merge
+        # Perform the merge. The rename settings come from the whole config
+        # stack, as they do for every other merge, while the merge drivers
+        # keep using the repository's own config file.
         gitattributes = r.get_gitattributes()
         config = r.get_config()
-        merger = Merger(r.object_store, gitattributes, config)
+        merger = Merger(
+            r.object_store,
+            gitattributes,
+            config,
+            renames=rename_options(r.get_config_stack()),
+        )
         merged_tree, conflicts = merger.merge_trees(base, ours, theirs)
 
         # Add the merged tree to the object store
@@ -8158,7 +8209,7 @@ def cherry_pick(  # noqa: D417
     Raises:
       Error: If there is no HEAD reference, commit cannot be found, or operation fails
     """
-    from ..merge import three_way_merge
+    from ..merge import Merger, rename_options, three_way_merge
 
     # Validate that committish is provided when needed
     if not (continue_ or abort) and committish is None:
@@ -8252,13 +8303,18 @@ def cherry_pick(  # noqa: D417
 
         # Perform three-way merge
         assert isinstance(head_commit, Commit)
+        merger = Merger(
+            r.object_store,
+            ours_label=ours_label,
+            theirs_label=theirs_label,
+            renames=rename_options(r.get_config_stack()),
+        )
         merged_tree, conflicts = three_way_merge(
             r.object_store,
             parent_commit,
             head_commit,
             cherry_pick_commit,
-            ours_label=ours_label,
-            theirs_label=theirs_label,
+            merger=merger,
         )
 
         # Add merged tree to object store
@@ -8282,6 +8338,10 @@ def cherry_pick(  # noqa: D417
         )
 
         if conflicts:
+            # Record the three sides of each conflict in the index, so that
+            # `git checkout --ours/--theirs`, `git add` and
+            # `dulwich cherry-pick --continue` all see what git sees.
+            _write_conflicted_index(r, merger.conflict_info)
             _write_pending_conflict_state(
                 r,
                 "CHERRY_PICK_HEAD",
@@ -8343,7 +8403,7 @@ def revert(
     Raises:
       Error: If revert fails due to conflicts or other issues
     """
-    from ..merge import three_way_merge
+    from ..merge import Merger, rename_options, three_way_merge
 
     # Normalize commits to a list
     if isinstance(commits, str | bytes | Commit | Tag):
@@ -8394,11 +8454,15 @@ def revert(
             assert isinstance(commit_to_revert, Commit)
             head_for_merge = r[head_commit_id]
             assert isinstance(head_for_merge, Commit)
+            merger = Merger(
+                r.object_store, renames=rename_options(r.get_config_stack())
+            )
             merged_tree, conflicts = three_way_merge(
                 r.object_store,
                 commit_to_revert,  # base
                 head_for_merge,  # ours
                 parent_commit,  # theirs
+                merger=merger,
             )
             r.object_store.add_object(merged_tree)
 
@@ -8412,6 +8476,7 @@ def revert(
                     change_iterator=changes,
                     config=r.get_config_stack(),
                 )
+                _write_conflicted_index(r, merger.conflict_info)
                 conflicted_paths = [c.decode("utf-8", "replace") for c in conflicts]
                 raise Error(f"Conflicts while reverting: {', '.join(conflicted_paths)}")
 

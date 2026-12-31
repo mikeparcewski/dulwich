@@ -22,14 +22,22 @@
 """Tests for merge functionality."""
 
 import importlib.util
+import stat
+import time
 import unittest
 
+from dulwich.config import ConfigDict
 from dulwich.merge import (
+    DEFAULT_RENAME_THRESHOLD,
     MergeConflict,
     Merger,
+    RenameOptions,
+    RenameOverrides,
     merge_blobs,
     octopus_merge,
+    parse_strategy_options,
     recursive_merge,
+    rename_options,
     three_way_merge,
     write_merge_labels,
 )
@@ -1213,3 +1221,558 @@ class MergeLabelsTests(unittest.TestCase):
             b"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n",
             merged,
         )
+
+
+FILE = b"10\n20\n30\n40\n50\n60\n70\n80\n"
+FILE_SHA = Blob.from_string(FILE).id
+OTHER = b"other\nfile\ncontent\nhere\nnow\n"
+
+
+def _build_tree(store, files):
+    """Build a tree from {path: content or (content, mode)}.
+
+    Args:
+      store: Object store to add the objects to
+      files: Mapping of path to blob content, or to a (content, mode) pair
+
+    Returns:
+      The SHA of the tree
+    """
+    root = {}
+    for path, value in files.items():
+        if isinstance(value, tuple):
+            content, mode = value
+        else:
+            content, mode = value, 0o100644
+        blob = Blob.from_string(content)
+        store.add_object(blob)
+        node = root
+        parts = path.split(b"/")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = (mode, blob.id)
+
+    def build(names):
+        tree = Tree()
+        for name in sorted(names):
+            value = names[name]
+            if isinstance(value, dict):
+                subtree = build(value)
+                store.add_object(subtree)
+                tree.add(name, 0o040000, subtree.id)
+            else:
+                tree.add(name, value[0], value[1])
+        return tree
+
+    tree = build(root)
+    store.add_object(tree)
+    return tree.id
+
+
+class RenameMergeTests(unittest.TestCase):
+    """Tests for merges that follow renames, as git does by default."""
+
+    def setUp(self):
+        self.repo = MemoryRepo()
+        self.addCleanup(self.repo.close)
+        if importlib.util.find_spec("merge3") is None:
+            raise DependencyMissing("merge3")
+        self.store = self.repo.object_store
+        self.base = self.commit({b"dir/f.txt": FILE, b"dir/o.txt": OTHER}, parents=[])
+
+    def commit(self, files, parents=None):
+        """Add a commit with the given contents and return it."""
+        parents = [self.base.id] if parents is None else parents
+        commit = make_commit(tree=_build_tree(self.store, files), parents=parents)
+        self.store.add_object(commit)
+        return commit
+
+    def merge(self, ours_files, theirs_files, **kwargs):
+        """Merge our and their contents against the base commit."""
+        ours = self.commit(ours_files)
+        theirs = self.commit(theirs_files)
+        tree_id, conflicts = three_way_merge(
+            self.store, self.base, ours, theirs, **kwargs
+        )
+        return tree_id, conflicts
+
+    def contents(self, tree_id):
+        """Return {path: (content, mode)} for a merged tree."""
+        result = {}
+
+        def walk(sha, prefix=b""):
+            obj = sha if not isinstance(sha, bytes) else self.store[sha]
+            for entry in obj.items():
+                path = prefix + entry.path
+                if stat.S_ISDIR(entry.mode):
+                    walk(entry.sha, path + b"/")
+                else:
+                    result[path] = (self.store[entry.sha].data, entry.mode)
+
+        walk(tree_id)
+        return result
+
+    def test_rename_and_edit_merges_at_new_name(self):
+        """A file renamed on one side and edited on the other merges once."""
+        tree_id, conflicts = self.merge(
+            {b"dir/g.txt": FILE, b"dir/o.txt": OTHER},
+            {b"dir/f.txt": FILE.replace(b"50\n", b"T\n"), b"dir/o.txt": OTHER},
+        )
+        self.assertEqual([], conflicts)
+        contents = self.contents(tree_id)
+        self.assertEqual(
+            {
+                b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100644),
+                b"dir/o.txt": (OTHER, 0o100644),
+            },
+            contents,
+        )
+
+    def test_rename_and_edit_on_both_sides(self):
+        """Edits on the renaming side and the other side are both kept."""
+        tree_id, conflicts = self.merge(
+            {b"dir/g.txt": FILE.replace(b"10\n", b"O\n")},
+            {b"dir/f.txt": FILE.replace(b"50\n", b"T\n")},
+        )
+        self.assertEqual([], conflicts)
+        contents = self.contents(tree_id)
+        self.assertEqual(
+            {
+                b"dir/g.txt": (
+                    FILE.replace(b"10\n", b"O\n").replace(b"50\n", b"T\n"),
+                    0o100644,
+                )
+            },
+            contents,
+        )
+
+    def test_rename_to_another_directory(self):
+        """A rename into another directory is followed too."""
+        tree_id, conflicts = self.merge(
+            {b"other/g.txt": FILE, b"dir/o.txt": OTHER},
+            {b"dir/f.txt": FILE.replace(b"50\n", b"T\n"), b"dir/o.txt": OTHER},
+        )
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {
+                b"other/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100644),
+                b"dir/o.txt": (OTHER, 0o100644),
+            },
+            self.contents(tree_id),
+        )
+
+    def test_rename_with_mode_change(self):
+        """A rename that also changes the mode still merges the content."""
+        tree_id, conflicts = self.merge(
+            {b"dir/g.txt": (FILE, 0o100755), b"dir/o.txt": OTHER},
+            {b"dir/f.txt": FILE.replace(b"50\n", b"T\n"), b"dir/o.txt": OTHER},
+        )
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {
+                b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100755),
+                b"dir/o.txt": (OTHER, 0o100644),
+            },
+            self.contents(tree_id),
+        )
+
+    def test_rename_with_mode_change_on_the_other_side_too(self):
+        """A mode change on the renaming side wins over an unchanged mode."""
+        tree_id, conflicts = self.merge(
+            {b"dir/g.txt": (FILE, 0o100755)},
+            {b"dir/f.txt": (FILE.replace(b"50\n", b"T\n"), 0o100755)},
+        )
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100755)},
+            self.contents(tree_id),
+        )
+
+    def test_both_sides_rename_to_the_same_name(self):
+        """Renaming to the same name is not a conflict in itself."""
+        tree_id, conflicts = self.merge({b"dir/s.txt": FILE}, {b"dir/s.txt": FILE})
+        self.assertEqual([], conflicts)
+        self.assertEqual({b"dir/s.txt": (FILE, 0o100644)}, self.contents(tree_id))
+
+    def test_both_sides_rename_to_the_same_name_disjoint_edits(self):
+        """Both sides' edits are merged into the one new name."""
+        tree_id, conflicts = self.merge(
+            {b"dir/s.txt": FILE.replace(b"10\n", b"O\n")},
+            {b"dir/s.txt": FILE.replace(b"50\n", b"T\n")},
+        )
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {
+                b"dir/s.txt": (
+                    FILE.replace(b"10\n", b"O\n").replace(b"50\n", b"T\n"),
+                    0o100644,
+                )
+            },
+            self.contents(tree_id),
+        )
+
+    def test_both_sides_rename_to_the_same_name_conflicting_edits(self):
+        """Overlapping edits after a rename give one conflict at the new name."""
+        merger = Merger(self.store)
+        ours = self.commit({b"dir/s.txt": FILE.replace(b"40\n", b"BOTH\n")})
+        theirs = self.commit({b"dir/s.txt": FILE.replace(b"40\n", b"THEIRS\n")})
+        tree_id, conflicts = merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/s.txt"], conflicts)
+        self.assertEqual([b"dir/s.txt"], list(merger.conflict_info))
+        info = merger.conflict_info[b"dir/s.txt"]
+        self.assertEqual((0o100644, FILE_SHA), (info.ancestor[0], info.ancestor[1]))
+        # Ancestor stage is the old name, so the content is still there.
+        self.assertEqual(FILE, self.store[info.ancestor[1]].data)
+        # One conflict, at the name both sides renamed to, with both versions
+        # of the change still in the file and the ancestor in stage 1.
+        merged = self.contents(tree_id)[b"dir/s.txt"][0]
+        self.assertIn(b"<<<<<<< ours\nBOTH\n=======\nTHEIRS\n>>>>>>> theirs\n", merged)
+        self.assertTrue(merged.endswith(b"50\n60\n70\n80\n"))
+
+    def test_rename_and_delete_conflicts_at_the_new_name(self):
+        """A rename against a deletion is a conflict, with no content lost."""
+        merger = Merger(self.store)
+        ours = self.commit({b"dir/g.txt": FILE, b"dir/o.txt": OTHER})
+        theirs = self.commit({b"dir/o.txt": OTHER})
+        tree_id, conflicts = merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/g.txt"], conflicts)
+        info = merger.conflict_info[b"dir/g.txt"]
+        # The ancestor and the surviving side are both at the new name.
+        self.assertIsNotNone(info.ancestor[1])
+        self.assertIsNotNone(info.ours[1])
+        self.assertEqual((None, None), info.theirs)
+        self.assertEqual(
+            {b"dir/g.txt": (FILE, 0o100644), b"dir/o.txt": (OTHER, 0o100644)},
+            self.contents(tree_id),
+        )
+
+    def test_rename_to_two_names_conflicts(self):
+        """Renaming to two different names is a conflict, keeping both files."""
+        merger = Merger(self.store)
+        ours = self.commit({b"dir/g.txt": FILE, b"dir/o.txt": OTHER})
+        theirs = self.commit({b"dir/h.txt": FILE, b"dir/o.txt": OTHER})
+        tree_id, conflicts = merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/g.txt", b"dir/h.txt"], sorted(conflicts))
+        self.assertEqual(
+            {
+                b"dir/g.txt": (FILE, 0o100644),
+                b"dir/h.txt": (FILE, 0o100644),
+                b"dir/o.txt": (OTHER, 0o100644),
+            },
+            self.contents(tree_id),
+        )
+        self.assertEqual([b"dir/g.txt", b"dir/h.txt"], sorted(merger.conflict_info))
+
+    def test_conflict_info_describes_one_merge(self):
+        """A merger reused for a second merge does not keep the first's paths."""
+        merger = Merger(self.store)
+        # The first merge renames dir/f.txt to dir/g.txt against a deletion, so
+        # its conflict is at the new name.
+        ours = self.commit({b"dir/g.txt": FILE, b"dir/o.txt": OTHER})
+        theirs = self.commit({b"dir/o.txt": OTHER})
+        merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/g.txt"], list(merger.conflict_info))
+
+        # The second merge conflicts on a path of its own, with no renames.
+        ours = self.commit({b"dir/f.txt": FILE.replace(b"50\n", b"A\n")})
+        theirs = self.commit({b"dir/f.txt": FILE.replace(b"50\n", b"B\n")})
+        _tree_id, conflicts = merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/f.txt"], conflicts)
+        self.assertEqual([b"dir/f.txt"], list(merger.conflict_info))
+
+    def test_two_files_renamed_to_one_name_conflicts(self):
+        """Two files renamed onto one name is a conflict."""
+        merger = Merger(self.store)
+        ours = self.commit({b"dir/new.txt": FILE})
+        theirs = self.commit({b"dir/new.txt": OTHER})
+        tree_id, conflicts = merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/new.txt"], conflicts)
+        self.assertEqual([b"dir/new.txt"], list(self.contents(tree_id)))
+
+    def test_rename_onto_a_name_the_other_side_added(self):
+        """Renaming onto a name the other side added is a conflict."""
+        merger = Merger(self.store)
+        ours = self.commit({b"dir/g.txt": FILE, b"dir/o.txt": OTHER})
+        theirs = self.commit({b"dir/g.txt": b"zz\nyy\nxx\n", b"dir/o.txt": OTHER})
+        tree_id, conflicts = merger.merge_trees(
+            self.store[self.base.tree],
+            self.store[ours.tree],
+            self.store[theirs.tree],
+        )
+        self.assertEqual([b"dir/g.txt"], conflicts)
+        self.assertEqual([b"dir/g.txt", b"dir/o.txt"], sorted(self.contents(tree_id)))
+
+    def test_renames_disabled_merges_on_paths(self):
+        """With renames off, a rename is an add and a delete."""
+        tree_id, conflicts = self.merge(
+            {b"dir/g.txt": FILE, b"dir/o.txt": OTHER},
+            {b"dir/f.txt": FILE.replace(b"50\n", b"T\n"), b"dir/o.txt": OTHER},
+            renames=RenameOptions(enabled=False),
+        )
+        self.assertEqual([b"dir/f.txt"], conflicts)
+        # Exactly what an unaided merge does: the file is deleted on one side
+        # and modified on the other.
+        contents = self.contents(tree_id)
+        self.assertEqual([b"dir/g.txt", b"dir/o.txt"], sorted(contents))
+
+    def test_renames_disabled_through_config(self):
+        """merge.renames = false turns the following off."""
+        config = ConfigDict()
+        config.set(("merge",), "renames", "false")
+        _, conflicts = self.merge(
+            {b"dir/g.txt": FILE, b"dir/o.txt": OTHER},
+            {b"dir/f.txt": FILE.replace(b"50\n", b"T\n"), b"dir/o.txt": OTHER},
+            config=config,
+        )
+        self.assertEqual([b"dir/f.txt"], conflicts)
+
+    def test_similarity_threshold_is_honoured(self):
+        """A file rewritten past the threshold is not treated as renamed."""
+        rewritten = FILE.replace(b"10\n", b"ONE\n").replace(b"20\n", b"TWO\n")
+        rewritten = rewritten.replace(b"30\n", b"THREE\n").replace(b"40\n", b"FOUR\n")
+        ours = {b"dir/g.txt": rewritten}
+        theirs = {b"dir/f.txt": FILE.replace(b"80\n", b"T\n")}
+
+        # At 38% similar this is below the default of 50, so it is not a
+        # rename and the file is left where it was.
+        tree_id, conflicts = self.merge(ours, theirs)
+        self.assertEqual([b"dir/f.txt"], conflicts)
+        self.assertEqual([b"dir/g.txt"], sorted(self.contents(tree_id)))
+
+        # A lower threshold follows it.
+        tree_id, conflicts = self.merge(
+            ours, theirs, renames=RenameOptions(threshold=30)
+        )
+        self.assertEqual([], conflicts)
+        self.assertEqual([b"dir/g.txt"], sorted(self.contents(tree_id)))
+
+    def test_merge_trees_keeps_working_without_renames(self):
+        """The old call signature and return values are unchanged."""
+        merger = Merger(self.store)
+        base = self.store[self.base.tree]
+        ours = self.store[
+            self.commit({b"dir/f.txt": b"changed\n", b"dir/o.txt": OTHER}).tree
+        ]
+        theirs = self.store[
+            self.commit({b"dir/f.txt": FILE, b"dir/o.txt": b"changed\n"}).tree
+        ]
+        tree_id, conflicts = merger.merge_trees(base, ours, theirs)
+        self.assertIsInstance(tree_id, Tree)
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            [b"dir/f.txt", b"dir/o.txt"],
+            sorted(p for p, _ in self.contents(tree_id).items()),
+        )
+
+    def test_many_moved_files_merge_quickly(self):
+        """A merge of many moved files follows every rename and stays fast.
+
+        Finding renames among files whose content changed is quadratic, so
+        this uses unchanged moves, which need no content comparison. Git
+        merges the same shape of change in a fraction of a second.
+        """
+        from dulwich.merge import _build_tree as build_tree
+        from dulwich.objects import Blob
+
+        count = 2000
+
+        def moved_files(prefix):
+            files = {}
+            for i in range(count):
+                content = (f"line {i}\n" * 20).encode()
+                blob = Blob.from_string(content)
+                self.store.add_object(blob)
+                files[prefix + b"/x%05d" % i] = (content, 0o100644, blob.id)
+            return files
+
+        base_files = moved_files(b"dir")
+        ours_files = moved_files(b"moved")
+        theirs_files = moved_files(b"dir")
+
+        def tree_of(files):
+            return build_tree(
+                self.store,
+                {path: (mode, sha) for path, (_, mode, sha) in files.items()},
+            )
+
+        merger = Merger(self.store)
+        started = time.time()
+        tree, conflicts = merger.merge_trees(
+            tree_of(base_files), tree_of(ours_files), tree_of(theirs_files)
+        )
+        self.assertLess(time.time() - started, 60)
+        self.assertEqual([], conflicts)
+        merged = self.contents(tree)
+        self.assertEqual(count, len(merged))
+        for i in range(count):
+            content = (f"line {i}\n" * 20).encode()
+            self.assertEqual((content, 0o100644), merged[b"moved/x%05d" % i])
+
+    def test_renamed_submodule_keeps_its_mode(self):
+        """A moved gitlink follows the rename and stays a gitlink."""
+        from dulwich.merge import _build_tree as build_tree
+
+        gitlink = b"a" * 40
+        edited = Blob.from_string(FILE.replace(b"50\n", b"T\n"))
+        self.store.add_object(edited)
+        base_tree = build_tree(
+            self.store,
+            {b"sub": (0o160000, gitlink), b"a.txt": (0o100644, FILE_SHA)},
+        )
+        ours_tree = build_tree(
+            self.store,
+            {b"sub2": (0o160000, gitlink), b"a.txt": (0o100644, FILE_SHA)},
+        )
+        theirs_tree = build_tree(
+            self.store,
+            {b"sub": (0o160000, gitlink), b"a.txt": (0o100644, edited.id)},
+        )
+        tree, conflicts = Merger(self.store).merge_trees(
+            base_tree, ours_tree, theirs_tree
+        )
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {(b"a.txt", 0o100644), (b"sub2", 0o160000)},
+            {(entry.path, entry.mode) for entry in tree.items()},
+        )
+
+    def test_recursive_merge_follows_renames(self):
+        """recursive_merge follows renames too, with the same arguments."""
+        base = make_commit(
+            tree=_build_tree(self.store, {b"dir/f.txt": FILE}), parents=[]
+        )
+        ours = make_commit(
+            tree=_build_tree(self.store, {b"dir/g.txt": FILE}), parents=[base.id]
+        )
+        theirs = make_commit(
+            tree=_build_tree(self.store, {b"dir/f.txt": FILE.replace(b"50\n", b"T\n")}),
+            parents=[base.id],
+        )
+        for store in (self.store,):
+            store.add_object(base)
+            store.add_object(ours)
+            store.add_object(theirs)
+        tree_id, conflicts = recursive_merge(self.store, [base.id], ours, theirs)
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100644)},
+            self.contents(tree_id),
+        )
+
+
+class RenameOptionsTests(unittest.TestCase):
+    """Tests for the rename settings and the command line options that set them."""
+
+    def test_defaults_match_git(self):
+        # Git leaves the merge rename limit unset; it only bounds the work
+        # when merge.renameLimit or diff.renameLimit says so.
+        self.assertEqual(
+            RenameOptions(enabled=True, threshold=DEFAULT_RENAME_THRESHOLD, limit=None),
+            RenameOptions.from_config(None),
+        )
+
+    def test_merge_renames_overrides_diff_renames(self):
+        config = ConfigDict()
+        config.set(("diff",), "renames", "false")
+        config.set(("merge",), "renames", "true")
+        self.assertTrue(RenameOptions.from_config(config).enabled)
+
+    def test_diff_renames_is_used_when_merge_says_nothing(self):
+        config = ConfigDict()
+        config.set(("diff",), "renames", "no")
+        self.assertFalse(RenameOptions.from_config(config).enabled)
+
+    def test_renames_accepts_the_other_git_spellings(self):
+        for value in (b"copies", b"log", b"1", b"on", b"yes", b"true"):
+            config = ConfigDict()
+            config.set(("merge",), "renames", value)
+            self.assertTrue(RenameOptions.from_config(config).enabled, value)
+        for value in (b"0", b"off", b"no", b"false"):
+            config = ConfigDict()
+            config.set(("merge",), "renames", value)
+            self.assertFalse(RenameOptions.from_config(config).enabled, value)
+
+    def test_invalid_renames_value_is_rejected(self):
+        config = ConfigDict()
+        config.set(("merge",), "renames", "maybe")
+        with self.assertRaises(ValueError):
+            RenameOptions.from_config(config)
+
+    def test_rename_limit(self):
+        config = ConfigDict()
+        config.set(("diff",), "renameLimit", "7")
+        self.assertEqual(7, RenameOptions.from_config(config).limit)
+        config.set(("merge",), "renameLimit", "0")
+        self.assertIsNone(RenameOptions.from_config(config).limit)
+
+    def test_negative_rename_limit_is_rejected(self):
+        config = ConfigDict()
+        config.set(("merge",), "renameLimit", "-1")
+        with self.assertRaises(ValueError):
+            RenameOptions.from_config(config)
+
+    def test_overrides_beat_the_config(self):
+        config = ConfigDict()
+        config.set(("merge",), "renames", "false")
+        config.set(("merge",), "renameLimit", "5")
+        options = rename_options(
+            config,
+            RenameOverrides(enabled=True, threshold=20, limit=0),
+        )
+        self.assertEqual(RenameOptions(enabled=True, threshold=20, limit=None), options)
+
+    def test_parse_strategy_options(self):
+        self.assertIsNone(parse_strategy_options(None))
+        self.assertEqual(RenameOverrides(), parse_strategy_options([]))
+        self.assertEqual(
+            RenameOverrides(enabled=False), parse_strategy_options(["no-renames"])
+        )
+        # Asking for renames at a threshold also turns them on.
+        self.assertEqual(
+            RenameOverrides(enabled=True, threshold=30),
+            parse_strategy_options(["find-renames=30"]),
+        )
+        self.assertEqual(
+            RenameOverrides(enabled=True, threshold=30),
+            parse_strategy_options([b"find-renames=30%"]),
+        )
+        self.assertEqual(
+            RenameOverrides(enabled=True),
+            parse_strategy_options(["no-renames", "find-renames"]),
+        )
+        self.assertEqual(RenameOverrides(), parse_strategy_options(["stat", "no-ff"]))
+
+    def test_parse_strategy_options_rejects_bad_thresholds(self):
+        for option in (
+            "find-renames=0",
+            "find-renames=101",
+            "find-renames=x",
+            "find-renames=-5",
+            "find-renames=",
+        ):
+            with self.assertRaises(ValueError, msg=option):
+                parse_strategy_options([option])

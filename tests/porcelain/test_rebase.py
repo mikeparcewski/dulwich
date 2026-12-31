@@ -21,6 +21,7 @@
 
 """Tests for porcelain rebase functions."""
 
+import importlib.util
 import os
 import shutil
 import tempfile
@@ -28,7 +29,7 @@ import tempfile
 from dulwich import porcelain
 from dulwich.repo import Repo
 
-from .. import TestCase
+from . import DependencyMissing, PorcelainTestCase, TestCase
 
 
 class RebasePorcelainTestCase(TestCase):
@@ -109,3 +110,86 @@ class RebasePorcelainTestCase(TestCase):
         self.assertIn(b"feature.txt", tree)
         self.assertIn(b"main.txt", tree)
         self.assertIn(b"README.md", tree)
+
+
+class RebaseRenameTests(PorcelainTestCase):
+    """Rebasing follows renames, as git's rebase does."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo_path = os.path.join(self.test_dir, "repo")
+        shutil.rmtree(self.repo_path, ignore_errors=True)
+        self.repo = Repo.init(self.repo_path, mkdir=True)
+        self.addCleanup(self.repo.close)
+
+    def _write(self, name: str, content: bytes) -> None:
+        path = os.path.join(self.repo_path, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content)
+
+    def _read(self, name: str) -> bytes:
+        with open(os.path.join(self.repo_path, name), "rb") as f:
+            return f.read()
+
+    def _commit(self, message: bytes) -> bytes:
+        porcelain.add(self.repo, paths=[self.repo_path])
+        return porcelain.commit(
+            self.repo,
+            message=message,
+            committer=b"Jane <jane@example.com>",
+            author=b"John <john@example.com>",
+        )
+
+    def test_rebase_follows_rename(self) -> None:
+        """A commit that edits a renamed file is rebased onto the new name."""
+        if importlib.util.find_spec("merge3") is None:
+            raise DependencyMissing("merge3")
+
+        self._write("dir/f.txt", b"10\n20\n30\n40\n")
+        self._write("dir/o.txt", b"keep\n")
+        self._commit(b"base")
+
+        # The feature commit edits dir/f.txt.
+        porcelain.branch_create(self.repo_path, "feature")
+        porcelain.checkout(self.repo_path, "feature")
+        self._write("dir/f.txt", b"10\nT\n30\n40\n")
+        porcelain.add(self.repo, paths=["dir"])
+        porcelain.commit(
+            self.repo,
+            message=b"edit f",
+            committer=b"Jane <jane@example.com>",
+            author=b"John <john@example.com>",
+        )
+
+        # Meanwhile master renames the file and changes another one.
+        porcelain.checkout(self.repo_path, "master")
+        porcelain.mv(self.repo, "dir/f.txt", "dir/g.txt")
+        self._write("dir/o.txt", b"keep\nand more\n")
+        porcelain.add(self.repo, paths=["dir"])
+        self._commit(b"rename f to g")
+
+        porcelain.checkout(self.repo_path, "feature")
+        new_shas = porcelain.rebase(self.repo_path, "master")
+
+        self.assertEqual(1, len(new_shas))
+
+        # The rebased commit carries the edit at the name the file moved to.
+        # (porcelain.rebase does not refresh the working tree; that is a
+        # separate gap, so the commit is what is checked here.)
+        head = self.repo.refs[b"refs/heads/feature"]
+        files = {}
+
+        def collect(tree, prefix: str = "") -> None:
+            for path, _mode, sha in tree.iteritems():
+                obj = self.repo.object_store[sha]
+                if hasattr(obj, "iteritems"):
+                    collect(obj, prefix + path.decode() + "/")
+                else:
+                    files[prefix + path.decode()] = obj.as_raw_string()
+
+        collect(self.repo[self.repo[head].tree])
+        self.assertEqual(
+            {"dir/g.txt": b"10\nT\n30\n40\n", "dir/o.txt": b"keep\nand more\n"},
+            files,
+        )

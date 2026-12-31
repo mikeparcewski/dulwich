@@ -5326,6 +5326,17 @@ class cmd_merge(Command):
             "--no-ff", action="store_true", help="Force create a merge commit"
         )
         parser.add_argument("-m", "--message", type=str, help="Merge commit message")
+        parser.add_argument(
+            "-X",
+            "--strategy-option",
+            action="append",
+            default=None,
+            metavar="OPTION",
+            help=(
+                "Merge strategy option, for example find-renames[=<n>] or "
+                "no-renames; these override the repository configuration"
+            ),
+        )
         parsed_args = parser.parse_args(args)
 
         try:
@@ -5342,6 +5353,7 @@ class cmd_merge(Command):
                 no_commit=parsed_args.no_commit,
                 no_ff=parsed_args.no_ff,
                 message=parsed_args.message,
+                strategy_options=parsed_args.strategy_option,
             )
 
             if conflicts:
@@ -5374,6 +5386,9 @@ class cmd_merge(Command):
                         merge_commit_id.decode(),
                     )
             return 0
+        except ValueError as e:
+            logger.error("%s", e)
+            return 1
         except InvalidPathError as e:
             logger.exception("unable to checkout working tree: %s", e)
             return 1
