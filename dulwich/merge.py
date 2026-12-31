@@ -1565,6 +1565,7 @@ def octopus_merge(
     other_commits: list[Commit],
     gitattributes: GitAttributes | None = None,
     config: Config | None = None,
+    renames: RenameOptions | RenameOverrides | None = None,
 ) -> tuple[Tree, list[bytes]]:
     """Perform an octopus merge of multiple commits.
 
@@ -1579,6 +1580,9 @@ def octopus_merge(
         other_commits: List of commits to merge (theirs)
         gitattributes: Optional GitAttributes object for checking merge drivers
         config: Optional Config object for loading merge driver configuration
+        renames: Rename settings for each pairwise merge; see
+            :class:`RenameOptions`. Files that one side renamed and another
+            changed are followed by default.
 
     Returns:
         tuple of (merged_tree, list_of_conflicted_paths)
@@ -1615,6 +1619,7 @@ def octopus_merge(
             other_commit,
             gitattributes,
             config,
+            renames=renames,
         )
 
         # Octopus merge refuses to proceed if there are conflicts

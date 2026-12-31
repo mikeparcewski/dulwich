@@ -7604,6 +7604,7 @@ def _do_octopus_merge(
     author: bytes | None = None,
     committer: bytes | None = None,
     env: Mapping[str, str] | None = None,
+    renames: "RenameOverrides | None" = None,
 ) -> tuple[ObjectID | None, list[bytes]]:
     """Internal octopus merge implementation that operates on an open repository.
 
@@ -7616,13 +7617,15 @@ def _do_octopus_merge(
       author: Optional author for merge commit
       committer: Optional committer for merge commit
       env: Environment to read the user identity from (defaults to os.environ)
+      renames: Optional settings that override the repository's rename
+        configuration for this merge
 
     Returns:
       Tuple of (merge_commit_sha, conflicts) where merge_commit_sha is None
       if no_commit=True or there were conflicts
     """
     from ..graph import find_octopus_base
-    from ..merge import octopus_merge
+    from ..merge import octopus_merge, rename_options
 
     # Get HEAD commit
     try:
@@ -7670,7 +7673,15 @@ def _do_octopus_merge(
     gitattributes = r.get_gitattributes()
     config = r.get_config()
     merged_tree, conflicts = octopus_merge(
-        r.object_store, merge_bases, head_commit, other_commits, gitattributes, config
+        r.object_store,
+        merge_bases,
+        head_commit,
+        other_commits,
+        gitattributes,
+        config,
+        # The rename settings come from the whole config stack, while the merge
+        # drivers keep using the repository's own config file, as elsewhere.
+        renames=rename_options(r.get_config_stack(), renames),
     )
 
     # Add merged tree to object store
@@ -7813,6 +7824,7 @@ def merge(
                     author,
                     committer,
                     env,
+                    renames=renames,
                 )
         else:
             # Single commit - use regular merge
@@ -7896,7 +7908,7 @@ def merge_tree(
     Raises:
       KeyError: If any of the tree-ish arguments cannot be resolved
     """
-    from ..merge import Merger
+    from ..merge import Merger, rename_options
 
     with open_repo_closing(repo) as r:
         # Resolve tree-ish arguments to actual trees
@@ -7904,10 +7916,17 @@ def merge_tree(
         ours = parse_tree(r, our_tree)
         theirs = parse_tree(r, their_tree)
 
-        # Perform the merge
+        # Perform the merge. The rename settings come from the whole config
+        # stack, as they do for every other merge, while the merge drivers
+        # keep using the repository's own config file.
         gitattributes = r.get_gitattributes()
         config = r.get_config()
-        merger = Merger(r.object_store, gitattributes, config)
+        merger = Merger(
+            r.object_store,
+            gitattributes,
+            config,
+            renames=rename_options(r.get_config_stack()),
+        )
         merged_tree, conflicts = merger.merge_trees(base, ours, theirs)
 
         # Add the merged tree to the object store

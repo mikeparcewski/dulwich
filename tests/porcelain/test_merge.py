@@ -1114,6 +1114,117 @@ class PorcelainMergeRenameTests(TestCase):
         self.assertIsNone(commit)
         self.assertEqual([b"dir/f.txt", b"dir/h.txt"], sorted(conflicts))
 
+    def test_octopus_merge_honours_the_rename_settings(self):
+        """Merging several commits honours the rename settings too.
+
+        Git's own octopus strategy gives up on this shape of merge instead of
+        following the rename, so the expectation here is dulwich's own: the
+        option has to reach the merge, whichever strategy runs it.
+        """
+        tmpdir = self._repo_with_base()
+        porcelain.branch_create(tmpdir, "renames")
+        porcelain.checkout(tmpdir, "renames")
+        porcelain.mv(tmpdir, "dir/f.txt", "dir/g.txt")
+        porcelain.commit(tmpdir, message=b"rename on a side branch")
+        porcelain.checkout(tmpdir, "master")
+        theirs = self._edit_on_branch(tmpdir, EDITED_FILE)
+
+        commit, conflicts = porcelain.merge(tmpdir, ["renames", theirs])
+
+        self.assertEqual([], conflicts)
+        self.assertIsNotNone(commit)
+        self.assertEqual([b"dir/g.txt", b"dir/o.txt"], self._index_paths(tmpdir))
+
+        other = self._repo_with_base()
+        porcelain.branch_create(other, "renames")
+        porcelain.checkout(other, "renames")
+        porcelain.mv(other, "dir/f.txt", "dir/g.txt")
+        porcelain.commit(other, message=b"rename on a side branch")
+        porcelain.checkout(other, "master")
+        theirs = self._edit_on_branch(other, EDITED_FILE)
+
+        commit, conflicts = porcelain.merge(
+            other, ["renames", theirs], strategy_options=["no-renames"]
+        )
+
+        self.assertIsNone(commit)
+        self.assertEqual([b"dir/f.txt"], conflicts)
+
+    def _tree_files(self, tmpdir: str, tree_id) -> dict[bytes, bytes]:
+        """Return every blob in a tree, keyed by its full path."""
+        with Repo(tmpdir) as r:
+            files = {}
+
+            def walk(tree, prefix=b""):
+                for name, _mode, sha in tree.iteritems():
+                    obj = r.object_store[sha]
+                    if isinstance(obj, Tree):
+                        walk(obj, prefix + name + b"/")
+                    else:
+                        files[prefix + name] = obj.as_raw_string()
+
+            walk(r.object_store[tree_id])
+            return files
+
+    def test_merge_tree_follows_rename(self):
+        """porcelain.merge_tree follows renames, as the merge itself does."""
+        tmpdir = self._repo_with_base()
+        with Repo(tmpdir) as r:
+            base = r.refs[b"refs/heads/master"]
+        theirs = self._edit_on_branch(tmpdir, EDITED_FILE)
+        self._rename_on_master(tmpdir)
+
+        merged, conflicts = porcelain.merge_tree(tmpdir, base, b"master", theirs)
+
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {b"dir/g.txt": EDITED_FILE, b"dir/o.txt": BASE_FILE},
+            self._tree_files(tmpdir, merged),
+        )
+
+    def test_merge_tree_renames_disabled(self):
+        """merge.renames=false reaches porcelain.merge_tree too."""
+        tmpdir = self._repo_with_base()
+        with Repo(tmpdir) as r:
+            base = r.refs[b"refs/heads/master"]
+        theirs = self._edit_on_branch(tmpdir, EDITED_FILE)
+        self._rename_on_master(tmpdir)
+        self._set_config(tmpdir, b"merge", b"renames", "false")
+
+        merged, conflicts = porcelain.merge_tree(tmpdir, base, b"master", theirs)
+
+        self.assertEqual([b"dir/f.txt"], conflicts)
+        # The rename is still applied, but the edit stays behind at the old
+        # name, which is what an unaided merge does with it.
+        self.assertEqual(
+            {b"dir/g.txt": BASE_FILE, b"dir/o.txt": BASE_FILE},
+            self._tree_files(tmpdir, merged),
+        )
+
+    def test_merge_tree_reads_the_whole_config_stack(self):
+        """merge.renames outside the repository reaches porcelain.merge_tree.
+
+        The merge itself reads the whole config stack; merge_tree used to look
+        only at the repository's own config file.
+        """
+        tmpdir = self._repo_with_base()
+        with Repo(tmpdir) as r:
+            base = r.refs[b"refs/heads/master"]
+        theirs = self._edit_on_branch(tmpdir, EDITED_FILE)
+        self._rename_on_master(tmpdir)
+
+        global_config = os.path.join(tmpdir, "globalconfig")
+        _write(global_config, b"[merge]\n\trenames = false\n")
+        self.overrideEnv("GIT_CONFIG_GLOBAL", global_config)
+
+        merged, conflicts = porcelain.merge_tree(tmpdir, base, b"master", theirs)
+
+        self.assertEqual([b"dir/f.txt"], conflicts)
+        self.assertEqual(
+            {b"dir/g.txt": BASE_FILE, b"dir/o.txt": BASE_FILE},
+            self._tree_files(tmpdir, merged),
+        )
+
     def _rename_and_edit_on_master(self, tmpdir: str, content: bytes) -> None:
         porcelain.mv(tmpdir, "dir/f.txt", "dir/g.txt")
         _write(os.path.join(tmpdir, "dir", "g.txt"), content)

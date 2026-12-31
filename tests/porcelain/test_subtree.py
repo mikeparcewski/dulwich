@@ -490,6 +490,110 @@ class SubtreeMergeTests(TestCase):
         self.assertIn(b"=======", file_blob.data)
         self.assertIn(b">>>>>>> theirs", file_blob.data)
 
+    def _commit_with_lib(self, files, parents, message, when):
+        """Return a commit whose tree is vendor/lib/ holding ``files``.
+
+        Args:
+            files: Mapping of file name to content
+            parents: Parent commit ids
+            message: Commit message
+            when: Author and committer time
+
+        Returns:
+            The stored commit
+        """
+        lib_tree = Tree()
+        for name, content in files.items():
+            blob = Blob.from_string(content)
+            self.repo.object_store.add_object(blob)
+            lib_tree.add(name, stat.S_IFREG | 0o644, blob.id)
+        self.repo.object_store.add_object(lib_tree)
+
+        vendor_tree = Tree()
+        vendor_tree.add(b"lib", stat.S_IFDIR, lib_tree.id)
+        self.repo.object_store.add_object(vendor_tree)
+
+        tree = Tree()
+        tree.add(b"vendor", stat.S_IFDIR, vendor_tree.id)
+        self.repo.object_store.add_object(tree)
+
+        commit = Commit()
+        commit.tree = tree.id
+        commit.parents = parents
+        commit.author = commit.committer = b"Test <test@example.com>"
+        commit.author_time = commit.commit_time = when
+        commit.author_timezone = commit.commit_timezone = 0
+        commit.encoding = b"UTF-8"
+        commit.message = message
+        self.repo.object_store.add_object(commit)
+        return commit
+
+    def _lib_tree(self, commit_id):
+        """Return the vendor/lib tree of a commit."""
+        repo = self.repo
+        tree = repo[repo[repo[commit_id].tree][b"vendor"][1]][b"lib"][1]
+        return repo[tree]
+
+    def test_subtree_merge_follows_rename(self) -> None:
+        """A file renamed inside the subtree is merged at its new name."""
+        # HEAD renames vendor/lib/file.txt to vendor/lib/other.txt ...
+        head = self._commit_with_lib(
+            {b"other.txt": b"base content\n"},
+            [self.base_commit.id],
+            b"Rename in the subtree",
+            1234567891,
+        )
+        self.repo.refs[b"HEAD"] = head.id
+        # ... while the merged commit edits the file under its old name.
+        merge_commit = self._commit_with_lib(
+            {b"file.txt": b"base content\nmodified line\n"},
+            [self.base_commit.id],
+            b"Edit in the subtree",
+            1234567892,
+        )
+
+        result_id = porcelain.subtree_merge(
+            self.repo, prefix=b"vendor/lib", commit=merge_commit
+        )
+
+        result_commit = self.repo[result_id]
+        self.assertIsInstance(result_commit, Commit)
+        lib_tree = self._lib_tree(result_id)
+        self.assertEqual([b"other.txt"], sorted(lib_tree))
+        self.assertEqual(
+            b"base content\nmodified line\n", self.repo[lib_tree[b"other.txt"][1]].data
+        )
+
+    def test_subtree_merge_renames_disabled(self) -> None:
+        """merge.renames=false turns rename following off inside a subtree."""
+        config = self.repo.get_config()
+        config.set((b"merge",), b"renames", "false")
+        config.write_to_path()
+
+        head = self._commit_with_lib(
+            {b"other.txt": b"base content\n"},
+            [self.base_commit.id],
+            b"Rename in the subtree",
+            1234567891,
+        )
+        self.repo.refs[b"HEAD"] = head.id
+        merge_commit = self._commit_with_lib(
+            {b"file.txt": b"base content\nmodified line\n"},
+            [self.base_commit.id],
+            b"Edit in the subtree",
+            1234567892,
+        )
+
+        result_id = porcelain.subtree_merge(
+            self.repo, prefix=b"vendor/lib", commit=merge_commit
+        )
+
+        lib_tree = self._lib_tree(result_id)
+        # Without rename following, the rename is an add and a delete: the
+        # file is reported as a conflict at its old name and the edit does not
+        # reach the name it moved to.
+        self.assertEqual(b"base content\n", self.repo[lib_tree[b"other.txt"][1]].data)
+
     def test_subtree_merge_nonexistent_prefix(self) -> None:
         """Test merging to a nonexistent prefix raises an error."""
         with self.assertRaises(porcelain.Error) as cm:

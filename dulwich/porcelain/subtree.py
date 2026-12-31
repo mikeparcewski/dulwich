@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING
 
 from dulwich.errors import NotCommitError
 from dulwich.graph import find_merge_base
-from dulwich.merge import three_way_merge
+from dulwich.merge import rename_options, three_way_merge
 from dulwich.objects import Commit, ObjectID, Tag, Tree
 from dulwich.objectspec import parse_commit
 from dulwich.refs import LOCAL_BRANCH_PREFIX, Ref
@@ -326,9 +326,14 @@ def subtree_merge(
         else:
             temp_base = None
 
-        # Perform the three-way merge
+        # Perform the three-way merge, with the same rename settings as the
+        # rest of the porcelain, so that merge.renames is honoured here too.
         merged_subtree, conflicts = three_way_merge(
-            r.object_store, temp_base, temp_head, temp_merge
+            r.object_store,
+            temp_base,
+            temp_head,
+            temp_merge,
+            renames=rename_options(r.get_config_stack()),
         )
 
         if conflicts and not squash:
