@@ -47,8 +47,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol, TypedDict
 
-from dulwich.graph import find_merge_base
 from dulwich.config import Config
+from dulwich.graph import find_merge_base
 from dulwich.merge import rename_options, three_way_merge
 from dulwich.objects import Commit, ObjectID
 from dulwich.objectspec import parse_commit

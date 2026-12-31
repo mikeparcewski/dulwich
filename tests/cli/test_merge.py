@@ -553,7 +553,9 @@ class CLIMergeRenameTests(TestCase):
         """-X find-renames=<n> is accepted by the CLI."""
         with tempfile.TemporaryDirectory() as tmpdir:
             theirs = self._repo_with_rename(tmpdir)
-            self.assertEqual(0, self._run_merge(tmpdir, theirs, "-X", "find-renames=50"))
+            self.assertEqual(
+                0, self._run_merge(tmpdir, theirs, "-X", "find-renames=50")
+            )
             self.assertEqual([b"dir/g.txt", b"dir/o.txt"], self._index_paths(tmpdir))
 
     def test_merge_cli_long_strategy_option(self):

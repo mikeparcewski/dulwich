@@ -237,9 +237,7 @@ class RenameOverrides:
         """
         return RenameOptions(
             enabled=options.enabled if self.enabled is None else self.enabled,
-            threshold=(
-                options.threshold if self.threshold is None else self.threshold
-            ),
+            threshold=(options.threshold if self.threshold is None else self.threshold),
             limit=(
                 options.limit
                 if self.limit is None
@@ -964,7 +962,9 @@ class Merger:
         plan = _RenamePlan(
             store=self.object_store,
             followed=followed,
-            ours_moves={new: old for old, new in followed.items() if old in ours_renames},
+            ours_moves={
+                new: old for old, new in followed.items() if old in ours_renames
+            },
             theirs_moves={
                 new: old for old, new in followed.items() if old in theirs_renames
             },
@@ -1017,9 +1017,7 @@ class Merger:
         for info in plan.conflicts:
             # Neither of these renames was folded, so the merge kept both files
             # and never saw that they are the same file.
-            self._record_conflict(
-                info.path, info.ancestor, info.ours, info.theirs
-            )
+            self._record_conflict(info.path, info.ancestor, info.ours, info.theirs)
             conflicts.append(info.path)
 
         merged = plan.unfold(merged)

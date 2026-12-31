@@ -1018,7 +1018,9 @@ class PorcelainMergeRenameTests(TestCase):
         self._rename_on_master(tmpdir)
         self._set_config(tmpdir, b"merge", b"renames", "false")
 
-        commit, conflicts = porcelain.merge(tmpdir, theirs, strategy_options=["find-renames"])
+        commit, conflicts = porcelain.merge(
+            tmpdir, theirs, strategy_options=["find-renames"]
+        )
 
         self.assertEqual([], conflicts)
         self.assertIsNotNone(commit)
@@ -1111,7 +1113,6 @@ class PorcelainMergeRenameTests(TestCase):
         commit, conflicts = porcelain.merge(tmpdir, theirs)
         self.assertIsNone(commit)
         self.assertEqual([b"dir/f.txt", b"dir/h.txt"], sorted(conflicts))
-
 
     def _rename_and_edit_on_master(self, tmpdir: str, content: bytes) -> None:
         porcelain.mv(tmpdir, "dir/f.txt", "dir/g.txt")

@@ -1321,8 +1321,10 @@ class RenameMergeTests(unittest.TestCase):
         self.assertEqual([], conflicts)
         contents = self.contents(tree_id)
         self.assertEqual(
-            {b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100644),
-             b"dir/o.txt": (OTHER, 0o100644)},
+            {
+                b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100644),
+                b"dir/o.txt": (OTHER, 0o100644),
+            },
             contents,
         )
 
@@ -1335,7 +1337,12 @@ class RenameMergeTests(unittest.TestCase):
         self.assertEqual([], conflicts)
         contents = self.contents(tree_id)
         self.assertEqual(
-            {b"dir/g.txt": (FILE.replace(b"10\n", b"O\n").replace(b"50\n", b"T\n"), 0o100644)},
+            {
+                b"dir/g.txt": (
+                    FILE.replace(b"10\n", b"O\n").replace(b"50\n", b"T\n"),
+                    0o100644,
+                )
+            },
             contents,
         )
 
@@ -1347,8 +1354,10 @@ class RenameMergeTests(unittest.TestCase):
         )
         self.assertEqual([], conflicts)
         self.assertEqual(
-            {b"other/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100644),
-             b"dir/o.txt": (OTHER, 0o100644)},
+            {
+                b"other/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100644),
+                b"dir/o.txt": (OTHER, 0o100644),
+            },
             self.contents(tree_id),
         )
 
@@ -1360,8 +1369,10 @@ class RenameMergeTests(unittest.TestCase):
         )
         self.assertEqual([], conflicts)
         self.assertEqual(
-            {b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100755),
-             b"dir/o.txt": (OTHER, 0o100644)},
+            {
+                b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100755),
+                b"dir/o.txt": (OTHER, 0o100644),
+            },
             self.contents(tree_id),
         )
 
@@ -1379,13 +1390,9 @@ class RenameMergeTests(unittest.TestCase):
 
     def test_both_sides_rename_to_the_same_name(self):
         """Renaming to the same name is not a conflict in itself."""
-        tree_id, conflicts = self.merge(
-            {b"dir/s.txt": FILE}, {b"dir/s.txt": FILE}
-        )
+        tree_id, conflicts = self.merge({b"dir/s.txt": FILE}, {b"dir/s.txt": FILE})
         self.assertEqual([], conflicts)
-        self.assertEqual(
-            {b"dir/s.txt": (FILE, 0o100644)}, self.contents(tree_id)
-        )
+        self.assertEqual({b"dir/s.txt": (FILE, 0o100644)}, self.contents(tree_id))
 
     def test_both_sides_rename_to_the_same_name_disjoint_edits(self):
         """Both sides' edits are merged into the one new name."""
@@ -1459,14 +1466,14 @@ class RenameMergeTests(unittest.TestCase):
         )
         self.assertEqual([b"dir/g.txt", b"dir/h.txt"], sorted(conflicts))
         self.assertEqual(
-            {b"dir/g.txt": (FILE, 0o100644),
-             b"dir/h.txt": (FILE, 0o100644),
-             b"dir/o.txt": (OTHER, 0o100644)},
+            {
+                b"dir/g.txt": (FILE, 0o100644),
+                b"dir/h.txt": (FILE, 0o100644),
+                b"dir/o.txt": (OTHER, 0o100644),
+            },
             self.contents(tree_id),
         )
-        self.assertEqual(
-            [b"dir/g.txt", b"dir/h.txt"], sorted(merger.conflict_info)
-        )
+        self.assertEqual([b"dir/g.txt", b"dir/h.txt"], sorted(merger.conflict_info))
 
     def test_two_files_renamed_to_one_name_conflicts(self):
         """Two files renamed onto one name is a conflict."""
@@ -1511,7 +1518,7 @@ class RenameMergeTests(unittest.TestCase):
         """merge.renames = false turns the following off."""
         config = ConfigDict()
         config.set(("merge",), "renames", "false")
-        tree_id, conflicts = self.merge(
+        _, conflicts = self.merge(
             {b"dir/g.txt": FILE, b"dir/o.txt": OTHER},
             {b"dir/f.txt": FILE.replace(b"50\n", b"T\n"), b"dir/o.txt": OTHER},
             config=config,
@@ -1630,14 +1637,14 @@ class RenameMergeTests(unittest.TestCase):
 
     def test_recursive_merge_follows_renames(self):
         """recursive_merge follows renames too, with the same arguments."""
-        base = make_commit(tree=_build_tree(self.store, {b"dir/f.txt": FILE}), parents=[])
+        base = make_commit(
+            tree=_build_tree(self.store, {b"dir/f.txt": FILE}), parents=[]
+        )
         ours = make_commit(
             tree=_build_tree(self.store, {b"dir/g.txt": FILE}), parents=[base.id]
         )
         theirs = make_commit(
-            tree=_build_tree(
-                self.store, {b"dir/f.txt": FILE.replace(b"50\n", b"T\n")}
-            ),
+            tree=_build_tree(self.store, {b"dir/f.txt": FILE.replace(b"50\n", b"T\n")}),
             parents=[base.id],
         )
         for store in (self.store,):
@@ -1659,7 +1666,7 @@ class RenameOptionsTests(unittest.TestCase):
         # Git leaves the merge rename limit unset; it only bounds the work
         # when merge.renameLimit or diff.renameLimit says so.
         self.assertEqual(
-            RenameOptions(enabled=True, threshold=50, limit=None),
+            RenameOptions(enabled=True, threshold=DEFAULT_RENAME_THRESHOLD, limit=None),
             RenameOptions.from_config(None),
         )
 
@@ -1711,9 +1718,7 @@ class RenameOptionsTests(unittest.TestCase):
             config,
             RenameOverrides(enabled=True, threshold=20, limit=0),
         )
-        self.assertEqual(
-            RenameOptions(enabled=True, threshold=20, limit=None), options
-        )
+        self.assertEqual(RenameOptions(enabled=True, threshold=20, limit=None), options)
 
     def test_parse_strategy_options(self):
         self.assertIsNone(parse_strategy_options(None))
@@ -1734,9 +1739,7 @@ class RenameOptionsTests(unittest.TestCase):
             RenameOverrides(enabled=True),
             parse_strategy_options(["no-renames", "find-renames"]),
         )
-        self.assertEqual(
-            RenameOverrides(), parse_strategy_options(["stat", "no-ff"])
-        )
+        self.assertEqual(RenameOverrides(), parse_strategy_options(["stat", "no-ff"]))
 
     def test_parse_strategy_options_rejects_bad_thresholds(self):
         for option in (
@@ -1748,4 +1751,3 @@ class RenameOptionsTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError, msg=option):
                 parse_strategy_options([option])
-

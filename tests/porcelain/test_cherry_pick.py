@@ -246,9 +246,7 @@ class PorcelainCherryPickTests(TestCase):
             self.assertTrue(
                 os.path.exists(os.path.join(tmpdir, ".git", "CHERRY_PICK_HEAD"))
             )
-            self.assertFalse(
-                os.path.exists(os.path.join(tmpdir, ".git", "MERGE_HEAD"))
-            )
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, ".git", "MERGE_HEAD")))
 
     def test_cherry_pick_root_commit(self):
         """Test cherry-pick of root commit (should fail)."""
