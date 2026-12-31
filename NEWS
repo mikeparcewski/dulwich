@@ -6,7 +6,6 @@
    and ``merge.renameLimit`` (with ``diff.renames`` and ``diff.renameLimit``
    as fallbacks) configure this, and ``dulwich merge -X find-renames[=<n>]``
    and ``-X no-renames`` override the configuration for one merge.
-   (Jelmer Vernooĳ)
 
  * Drop support for Python 3.10. (Jelmer Vernooĳ)
 
