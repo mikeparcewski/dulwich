@@ -23,6 +23,7 @@
 
 import importlib.util
 import stat
+import time
 import unittest
 
 from dulwich.config import ConfigDict
@@ -1555,13 +1556,82 @@ class RenameMergeTests(unittest.TestCase):
             sorted(p for p, _ in self.contents(tree_id).items()),
         )
 
+    def test_many_moved_files_merge_quickly(self):
+        """A merge of many moved files follows every rename and stays fast.
+
+        Finding renames among files whose content changed is quadratic, so
+        this uses unchanged moves, which need no content comparison. Git
+        merges the same shape of change in a fraction of a second.
+        """
+        from dulwich.merge import _build_tree as build_tree
+        from dulwich.objects import Blob
+
+        count = 2000
+
+        def moved_files(prefix):
+            files = {}
+            for i in range(count):
+                content = (f"line {i}\n" * 20).encode()
+                blob = Blob.from_string(content)
+                self.store.add_object(blob)
+                files[prefix + b"/x%05d" % i] = (content, 0o100644, blob.id)
+            return files
+
+        base_files = moved_files(b"dir")
+        ours_files = moved_files(b"moved")
+        theirs_files = moved_files(b"dir")
+
+        def tree_of(files):
+            return build_tree(
+                self.store,
+                {path: (mode, sha) for path, (_, mode, sha) in files.items()},
+            )
+
+        merger = Merger(self.store)
+        started = time.time()
+        tree, conflicts = merger.merge_trees(
+            tree_of(base_files), tree_of(ours_files), tree_of(theirs_files)
+        )
+        self.assertLess(time.time() - started, 60)
+        self.assertEqual([], conflicts)
+        merged = self.contents(tree)
+        self.assertEqual(count, len(merged))
+        for i in range(count):
+            content = (f"line {i}\n" * 20).encode()
+            self.assertEqual((content, 0o100644), merged[b"moved/x%05d" % i])
+
+    def test_recursive_merge_follows_renames(self):
+        """recursive_merge follows renames too, with the same arguments."""
+        base = make_commit(tree=_build_tree(self.store, {b"dir/f.txt": FILE}), parents=[])
+        ours = make_commit(
+            tree=_build_tree(self.store, {b"dir/g.txt": FILE}), parents=[base.id]
+        )
+        theirs = make_commit(
+            tree=_build_tree(
+                self.store, {b"dir/f.txt": FILE.replace(b"50\n", b"T\n")}
+            ),
+            parents=[base.id],
+        )
+        for store in (self.store,):
+            store.add_object(base)
+            store.add_object(ours)
+            store.add_object(theirs)
+        tree_id, conflicts = recursive_merge(self.store, [base.id], ours, theirs)
+        self.assertEqual([], conflicts)
+        self.assertEqual(
+            {b"dir/g.txt": (FILE.replace(b"50\n", b"T\n"), 0o100644)},
+            self.contents(tree_id),
+        )
+
 
 class RenameOptionsTests(unittest.TestCase):
     """Tests for the rename settings and the command line options that set them."""
 
     def test_defaults_match_git(self):
+        # Git leaves the merge rename limit unset; it only bounds the work
+        # when merge.renameLimit or diff.renameLimit says so.
         self.assertEqual(
-            RenameOptions(enabled=True, threshold=50, limit=200),
+            RenameOptions(enabled=True, threshold=50, limit=None),
             RenameOptions.from_config(None),
         )
 
@@ -1644,3 +1714,4 @@ class RenameOptionsTests(unittest.TestCase):
         for option in ("find-renames=0", "find-renames=101", "find-renames=x"):
             with self.assertRaises(ValueError, msg=option):
                 parse_strategy_options([option])
+

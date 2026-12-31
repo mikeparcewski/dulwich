@@ -55,7 +55,7 @@ else:
 
 from dulwich.attrs import GitAttributes
 from dulwich.config import Config
-from dulwich.diff_tree import CHANGE_RENAME, MAX_FILES, RenameDetector
+from dulwich.diff_tree import CHANGE_RENAME, RenameDetector
 from dulwich.merge_drivers import get_merge_driver_registry
 from dulwich.object_store import BaseObjectStore
 from dulwich.objects import S_ISGITLINK, Blob, Commit, ObjectID, Tree, is_blob, is_tree
@@ -125,12 +125,15 @@ class RenameOptions:
       limit: Maximum number of added and deleted files to compare when
         looking for renames with changed content, or None for no limit. The
         detector compares at most ``limit ** 2`` pairs, so this bounds the
-        work done for large changes.
+        work done for large changes. Git leaves the merge limit unset, and so
+        does this: finding renames among many changed files is quadratic in
+        pure Python, and ``merge.renameLimit`` is there for anyone who needs
+        to bound it.
     """
 
     enabled: bool = True
     threshold: int = DEFAULT_RENAME_THRESHOLD
-    limit: int | None = MAX_FILES
+    limit: int | None = None
 
     @classmethod
     def from_config(cls, config: Config | None = None) -> "RenameOptions":
@@ -192,7 +195,9 @@ def _config_rename_limit(config: Config | None) -> int | None:
                 raise ValueError(f"negative rename limit: {limit}")
             # Git treats a limit of 0 as "no limit".
             return limit or None
-    return MAX_FILES
+    # Git does not bound rename detection while merging unless it is asked
+    # to, however many files moved.
+    return None
 
 
 @dataclass(frozen=True)
