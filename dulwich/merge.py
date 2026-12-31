@@ -19,7 +19,20 @@
 # License, Version 2.0.
 #
 
-"""Git merge implementation."""
+"""Git merge implementation.
+
+Merges follow renames the way ``git merge`` does: when one side moves or
+renames a file and the other side changes it, the change is applied to the
+name the file moved to, and a conflict is reported at that name.  Renames
+are found by comparing the contents of the two sides against the common
+ancestor, at 50 percent similarity or better by default.
+
+The behaviour is configured the way git's is, through ``merge.renames``
+(falling back to ``diff.renames``) and ``merge.renameLimit`` (falling back
+to ``diff.renameLimit``); see :class:`RenameOptions`.  Callers that want to
+override the configuration for one merge pass :class:`RenameOverrides`, as
+``dulwich merge -X no-renames`` does.
+"""
 
 __all__ = [
     "DEFAULT_RENAME_THRESHOLD",
